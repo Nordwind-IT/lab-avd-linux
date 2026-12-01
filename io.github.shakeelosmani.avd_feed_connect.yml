@@ -292,6 +292,14 @@ modules:
       - type: patch
         paths:
           - patches/freerdp-0004-avd-shortpath-managed.patch
+      # SDL client: WebAuthn (security key) dialogs. The PIN prompt gets a clear
+      # title, the keyboard focus and a caret; the "touch your key" notice is a
+      # non-blocking window that closes when the touch wait ends (was a blocking
+      # SDL message box); dialog size and font follow the display scale
+      # (FREERDP_SDL_DIALOG_SCALE overrides it). Logs "webauthn-ui:" at INFO.
+      - type: patch
+        paths:
+          - patches/freerdp-0005-sdl-webauthn-dialogs.patch
 
   # ---- Teams call-optimization add-in (freerdp-teams-redir) --------------
   # Unofficial FreeRDP 3 DVC plugin: runs Teams call media on the LOCAL
