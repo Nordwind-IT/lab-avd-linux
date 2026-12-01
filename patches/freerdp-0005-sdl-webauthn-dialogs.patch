@@ -1,4 +1,4 @@
-From b14e3e9bc65f4dacee1dbd8bb11111b13e20f469 Mon Sep 17 00:00:00 2001
+From c60959107d4690a89ea7f8438e70db33d6e3dbef Mon Sep 17 00:00:00 2001
 From: Nordwind Lab <lab@invalid>
 Date: Tue, 1 Dec 2026 16:31:19 +0100
 Subject: [PATCH] sdl: readable PIN dialog and non-blocking touch notice for
@@ -11,7 +11,7 @@ credentials dialog and the notification in a blocking
 SDL_ShowSimpleMessageBox, which is tiny on HiDPI, needs an OK click and
 stalls the SDL main loop while the key waits.
 
-* The PIN dialog is titled "Security key PIN". Its window is created hidden,
+* The PIN dialog is titled "Security key PIN for <target>". Its window is created hidden,
   gets its parent before it is mapped, is shown and raised, and the raise is
   repeated for a few seconds until the window has the keyboard focus. The
   active input is highlighted when the dialog opens (it was only marked after
@@ -19,16 +19,16 @@ stalls the SDL main loop while the key waits.
 * The touch notification is a non-focusable notice window drawn with the
   dialog widgets. It is created on the SDL main thread when the wait starts
   and closed when the cancelPreviousNotification event arrives (success,
-  error, abort) or after its timeout.
+  error, abort) or at client teardown. It has no timeout.
 * The dialog windows are sized for the display: window size, widget geometry
   and font follow SDL_GetWindowDisplayScale and the pixel density. Text is
   drawn 1:1 with a font of the right size instead of a 64 pt texture scaled
   to the widget height. FREERDP_SDL_DIALOG_SCALE overrides the scale. Colors
   have more contrast, the selected button is no longer yellow.
-* webauthn-ui: INFO log lines for dialog open/close, focus, scale and the
-  touch wait.
+* webauthn-ui: INFO log lines for the PIN dialog and the touch wait, sdl-dialog:
+  DEBUG lines for the generic dialog diagnostics.
 ---
- channels/rdpewa/client/rdpewa_fido.c          |   8 +-
+ channels/rdpewa/client/rdpewa_fido.c          |   5 +
  client/SDL/SDL3/dialogs/CMakeLists.txt        |   2 +
  client/SDL/SDL3/dialogs/sdl_button.cpp        |   6 +-
  client/SDL/SDL3/dialogs/sdl_buttons.cpp       |   5 +-
@@ -40,8 +40,8 @@ stalls the SDL main loop while the key waits.
  .../SDL3/dialogs/sdl_input_widget_pair.cpp    |  10 +-
  .../SDL3/dialogs/sdl_input_widget_pair.hpp    |   6 +-
  .../dialogs/sdl_input_widget_pair_list.cpp    |  84 +++++--
- client/SDL/SDL3/dialogs/sdl_notice_dialog.cpp | 205 ++++++++++++++++++
- client/SDL/SDL3/dialogs/sdl_notice_dialog.hpp |  39 ++++
+ client/SDL/SDL3/dialogs/sdl_notice_dialog.cpp | 210 ++++++++++++++++++
+ client/SDL/SDL3/dialogs/sdl_notice_dialog.hpp |  42 ++++
  client/SDL/SDL3/dialogs/sdl_select.cpp        |   4 +-
  client/SDL/SDL3/dialogs/sdl_select_list.cpp   |  16 +-
  .../SDL3/dialogs/sdl_selectable_widget.cpp    |   5 +
@@ -50,14 +50,14 @@ stalls the SDL main loop while the key waits.
  client/SDL/SDL3/dialogs/sdl_widget.hpp        |  24 +-
  client/SDL/SDL3/dialogs/sdl_widget_list.cpp   |  90 +++++++-
  client/SDL/SDL3/dialogs/sdl_widget_list.hpp   |  15 ++
- client/SDL/SDL3/sdl_channels.cpp              |  37 +---
- client/SDL/SDL3/sdl_freerdp.cpp               |   6 +
- 24 files changed, 627 insertions(+), 168 deletions(-)
+ client/SDL/SDL3/sdl_channels.cpp              |  36 +--
+ client/SDL/SDL3/sdl_freerdp.cpp               |   7 +
+ 24 files changed, 633 insertions(+), 167 deletions(-)
  create mode 100644 client/SDL/SDL3/dialogs/sdl_notice_dialog.cpp
  create mode 100644 client/SDL/SDL3/dialogs/sdl_notice_dialog.hpp
 
 diff --git a/channels/rdpewa/client/rdpewa_fido.c b/channels/rdpewa/client/rdpewa_fido.c
-index 37a5666..b3f1fdf 100644
+index 37a5666..719ede5 100644
 --- a/channels/rdpewa/client/rdpewa_fido.c
 +++ b/channels/rdpewa/client/rdpewa_fido.c
 @@ -123,9 +123,12 @@ static bool notifyWait(rdpContext* context, HANDLE ft, fido_dev_t* dev)
@@ -81,17 +81,14 @@ index 37a5666..b3f1fdf 100644
  	(void)notify(context, id, false);
  
  	/* Poll for touch with 200ms intervals */
-@@ -182,7 +186,9 @@ static int rdpewa_fido_select_device(rdpContext* context, fido_dev_t** devs, siz
+@@ -182,6 +186,7 @@ static int rdpewa_fido_select_device(rdpContext* context, fido_dev_t** devs, siz
  	}
  
  	(void)notify(context, id, true);
--	return selected;
 +	WLog_INFO(TAG, "webauthn-ui: touch wait ended (%s)", (selected >= 0) ? "key touched" : "no touch");
-+	WLog_INFO(TAG, "webauthn-ui: touch wait ended (%s)",
-+	          (selected >= 0) ? "key touched" : "no touch");
+ 	return selected;
  }
  
- /**
 diff --git a/client/SDL/SDL3/dialogs/CMakeLists.txt b/client/SDL/SDL3/dialogs/CMakeLists.txt
 index 5d15882..61e2f06 100644
 --- a/client/SDL/SDL3/dialogs/CMakeLists.txt
@@ -230,7 +227,7 @@ index 6b0cd93..886ebf9 100644
  
  void SDLConnectionDialog::destroyWindow()
 diff --git a/client/SDL/SDL3/dialogs/sdl_dialogs.cpp b/client/SDL/SDL3/dialogs/sdl_dialogs.cpp
-index f9c1aa8..0785abd 100644
+index f9c1aa8..8e1417e 100644
 --- a/client/SDL/SDL3/dialogs/sdl_dialogs.cpp
 +++ b/client/SDL/SDL3/dialogs/sdl_dialogs.cpp
 @@ -35,6 +35,8 @@
@@ -248,7 +245,7 @@ index f9c1aa8..0785abd 100644
  	size_t titlesize = 0;
 -	winpr_asprintf(&title, &titlesize, "Credentials required for %s", target);
 +	if (reason == AUTH_FIDO_PIN)
-+		winpr_asprintf(&title, &titlesize, "Security key PIN");
++		winpr_asprintf(&title, &titlesize, "Security key PIN for %s", target);
 +	else
 +		winpr_asprintf(&title, &titlesize, "Credentials required for %s", target);
  
@@ -398,7 +395,7 @@ index 892fdb9..f0b2e3a 100644
    private:
  	Uint32 _flags{};
 diff --git a/client/SDL/SDL3/dialogs/sdl_input_widget_pair_list.cpp b/client/SDL/SDL3/dialogs/sdl_input_widget_pair_list.cpp
-index 36f30a4..c2b300b 100644
+index 36f30a4..b716306 100644
 --- a/client/SDL/SDL3/dialogs/sdl_input_widget_pair_list.cpp
 +++ b/client/SDL/SDL3/dialogs/sdl_input_widget_pair_list.cpp
 @@ -18,15 +18,19 @@
@@ -470,7 +467,7 @@ index 36f30a4..c2b300b 100644
 +	Uint64 lastRaise = start;
 +	bool focused = false;
 +	bool focusWarned = false;
-+	WLog_INFO(TAG, "webauthn-ui: input dialog shown, waiting for keyboard focus");
++	WLog_DBG(TAG, "sdl-dialog: input dialog shown, waiting for keyboard focus");
 +
 +	auto applyHighlight = [this]()
 +	{
@@ -504,7 +501,7 @@ index 36f30a4..c2b300b 100644
 +				if ((SDL_GetWindowFlags(_window.get()) & SDL_WINDOW_INPUT_FOCUS) != 0)
 +				{
 +					focused = true;
-+					WLog_INFO(TAG, "webauthn-ui: input dialog has keyboard focus after %" PRIu64
++					WLog_DBG(TAG, "sdl-dialog: input dialog has keyboard focus after %" PRIu64
 +					               " ms",
 +					          now - start);
 +				}
@@ -516,7 +513,7 @@ index 36f30a4..c2b300b 100644
 +					else if (!focusWarned)
 +					{
 +						focusWarned = true;
-+						WLog_WARN(TAG, "webauthn-ui: input dialog has no keyboard focus, "
++						WLog_WARN(TAG, "sdl-dialog: input dialog has no keyboard focus, "
 +						               "click into the window");
 +					}
 +				}
@@ -549,17 +546,17 @@ index 36f30a4..c2b300b 100644
  	if (forward)
  		std::ignore = SDL_PushEvent(&*forward);
  
-+	WLog_INFO(TAG, "webauthn-ui: input dialog closed, result %d", res);
++	WLog_DBG(TAG, "sdl-dialog: input dialog closed, result %d", res);
 +
  	if (!SDL_StopTextInput(_window.get()))
  		return -4;
  
 diff --git a/client/SDL/SDL3/dialogs/sdl_notice_dialog.cpp b/client/SDL/SDL3/dialogs/sdl_notice_dialog.cpp
 new file mode 100644
-index 0000000..d58ff59
+index 0000000..825204e
 --- /dev/null
 +++ b/client/SDL/SDL3/dialogs/sdl_notice_dialog.cpp
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,210 @@
 +/**
 + * FreeRDP: A Remote Desktop Protocol Implementation
 + * SDL Client helper dialogs
@@ -745,6 +742,11 @@ index 0000000..d58ff59
 +		delete args;
 +}
 +
++void sdl_notice_shutdown()
++{
++	notice_close();
++}
++
 +bool sdl_notice_handle_event(const SDL_Event& event)
 +{
 +	if (!g_notice)
@@ -767,10 +769,10 @@ index 0000000..d58ff59
 +}
 diff --git a/client/SDL/SDL3/dialogs/sdl_notice_dialog.hpp b/client/SDL/SDL3/dialogs/sdl_notice_dialog.hpp
 new file mode 100644
-index 0000000..1889ec2
+index 0000000..0c3adbc
 --- /dev/null
 +++ b/client/SDL/SDL3/dialogs/sdl_notice_dialog.hpp
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,42 @@
 +/**
 + * FreeRDP: A Remote Desktop Protocol Implementation
 + * SDL Client helper dialogs
@@ -806,6 +808,9 @@ index 0000000..1889ec2
 +void sdl_notice_show(uint64_t id, const std::string& title, const std::string& message,
 +                     uint32_t timeoutMS);
 +void sdl_notice_close(uint64_t id);
++
++/** Close a notice that is still open. Must be called from the SDL main thread before SDL_Quit. */
++void sdl_notice_shutdown();
 +
 +/** Redraw the notice on window events and handle its close request.
 + *  @return true if the event belongs to the notice window and was consumed. */
@@ -1192,7 +1197,7 @@ index 1e13326..a4b6b41 100644
 +	SdlDialogScale _scale = {};
  };
 diff --git a/client/SDL/SDL3/dialogs/sdl_widget_list.cpp b/client/SDL/SDL3/dialogs/sdl_widget_list.cpp
-index a83c101..4c2cb65 100644
+index a83c101..92f1a54 100644
 --- a/client/SDL/SDL3/dialogs/sdl_widget_list.cpp
 +++ b/client/SDL/SDL3/dialogs/sdl_widget_list.cpp
 @@ -1,24 +1,102 @@
@@ -1254,8 +1259,8 @@ index a83c101..4c2cb65 100644
 +		widget_log_error(false, "SDL_SetWindowSize");
 +	std::ignore = SDL_SyncWindow(window);
 +
-+	WLog_INFO(TAG,
-+	          "webauthn-ui: dialog '%s' %dx%d window units (design %dx%d), layout scale %.2f, "
++	WLog_DBG(TAG,
++	          "sdl-dialog: dialog '%s' %dx%d window units (design %dx%d), layout scale %.2f, "
 +	          "pixel density %.2f, font scale %.2f",
 +	          title.c_str(), sw, sh, w, h, static_cast<double>(_scale.layout),
 +	          static_cast<double>(_scale.density), static_cast<double>(_scale.pixels));
@@ -1345,7 +1350,7 @@ index ab3a582..3277340 100644
  	SDL_Color _backgroundcolor{ 0x38, 0x36, 0x35, 0xff };
  };
 diff --git a/client/SDL/SDL3/sdl_channels.cpp b/client/SDL/SDL3/sdl_channels.cpp
-index ac358dd..9169b48 100644
+index ac358dd..eab7193 100644
 --- a/client/SDL/SDL3/sdl_channels.cpp
 +++ b/client/SDL/SDL3/sdl_channels.cpp
 @@ -31,6 +31,7 @@
@@ -1356,7 +1361,7 @@ index ac358dd..9169b48 100644
  
  void sdl_OnChannelConnectedEventHandler(void* context, const ChannelConnectedEventArgs* e)
  {
-@@ -123,34 +124,12 @@ void sdl_OnUserNotificationEventHandler(void* context, const UserNotificationEve
+@@ -123,34 +124,11 @@ void sdl_OnUserNotificationEventHandler(void* context, const UserNotificationEve
  	if (strcmp(e->e.Sender, RDPEWA_CHANNEL_NAME) != 0)
  		return;
  
@@ -1395,11 +1400,10 @@ index ac358dd..9169b48 100644
 -	    ud, false);
 +		sdl_notice_close(e->messageID);
 +	else
-+		sdl_notice_show(e->messageID, "Security key", e->message ? e->message : "",
-+		                e->timeoutMS);
++		sdl_notice_show(e->messageID, "Security key", e->message ? e->message : "", 0);
  }
 diff --git a/client/SDL/SDL3/sdl_freerdp.cpp b/client/SDL/SDL3/sdl_freerdp.cpp
-index f3eb055..b4219a2 100644
+index f3eb055..a4affef 100644
 --- a/client/SDL/SDL3/sdl_freerdp.cpp
 +++ b/client/SDL/SDL3/sdl_freerdp.cpp
 @@ -67,6 +67,7 @@
@@ -1422,6 +1426,14 @@ index f3eb055..b4219a2 100644
  				/* The connection dialog paints on window events, so let it see them even
  				 * after the session is gone: it may still show an error message. */
  				if (sdl->getDialog().handleEvent(windowEvent))
+@@ -733,6 +739,7 @@ int main(int argc, char* argv[])
+ 		    sdl->cleanup();
+ 		    freerdp_del_signal_cleanup_handler(sdl->context(), sdl_term_handler);
+ 		    sdl_dialogs_uninit();
++		    sdl_notice_shutdown();
+ 		    SDL_Quit();
+ 	    });
+ 	if (!freerdp_add_signal_cleanup_handler(sdl->context(), sdl_term_handler))
 -- 
 2.56.1
 
