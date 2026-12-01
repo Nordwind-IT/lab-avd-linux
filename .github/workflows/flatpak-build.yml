@@ -1,0 +1,64 @@
+name: Flatpak build
+
+# Builds the Flatpak from the PR's working tree, so a change that breaks the
+# build (manifest, patches, packaging) is caught before merge. The resulting
+# bundle is attached to the run so reviewers can install and try it. Nothing is
+# signed or published here; releases are built by release.yml.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]   # keeps the build cache warm for pull requests
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flatpak-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+
+      # The tracked manifest pins the app module to a published commit, which a
+      # PR head (often on a fork) is not part of. Build from a temp copy whose
+      # last module (avd-feed-connect) uses the checked-out tree instead. The
+      # copy stays at the repo root so the patches/ paths still resolve.
+      - name: Point the app module at this checkout
+        run: |
+          set -eu
+          awk '
+            skip { next }
+            /^  - name: avd-feed-connect$/ { found = 1 }
+            found && /^    sources:$/ {
+              print
+              print "      - type: dir"
+              print "        path: ."
+              done = 1; skip = 1; next
+            }
+            { print }
+            END { if (!done) { print "app module not found in manifest" > "/dev/stderr"; exit 1 } }
+          ' io.github.shakeelosmani.avd_feed_connect.yml > pr-build.yml
+
+      - name: Build
+        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          manifest-path: pr-build.yml
+          bundle: avd_feed_connect.flatpak
+          cache-key: flatpak-builder-${{ hashFiles('io.github.shakeelosmani.avd_feed_connect.yml', 'patches/**') }}
+          upload-artifact: false
+
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: avd_feed_connect-flatpak
+          path: avd_feed_connect.flatpak
+          retention-days: 7
