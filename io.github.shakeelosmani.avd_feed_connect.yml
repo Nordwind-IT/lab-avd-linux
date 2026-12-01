@@ -238,8 +238,9 @@ modules:
       - -DWITH_MANPAGES=OFF
       # Experimental reliable-UDP multitransport (MS-RDPEUDP/RDPEUDP2/RDPEMT),
       # client side only; opt out at runtime with /multitransport:tcp-only.
-      # FreeRDP currently declines UDP when the main connection goes through a
-      # gateway, so AVD sessions stay on TCP for now.
+      # Upstream FreeRDP declines UDP when the main connection goes through a
+      # gateway; patch 0004 below tries RDP Shortpath to the session host for
+      # the ARM (AVD) gateway and otherwise keeps the session on TCP.
       - -DWITH_RDPEUDP=ON
       - -DWITH_RDPEUDP_SERVER=OFF
       - -DCHANNEL_RDPECAM_CLIENT=ON
@@ -282,6 +283,15 @@ modules:
       - type: patch
         paths:
           - patches/freerdp-0002-multimon-anchor-topleft-primary.patch
+      # Experimental RDP Shortpath for managed networks: behind the ARM (AVD)
+      # gateway, try the reliable UDP tunnel straight to the session host's
+      # private address on port 3390 instead of declining it; falls back to
+      # TCP when that fails. Logs every step as "shortpath:" at INFO.
+      # FREERDP_SHORTPATH=0 turns it off, FREERDP_SHORTPATH_TARGET=ip[:port]
+      # (comma separated) overrides the addresses for testing.
+      - type: patch
+        paths:
+          - patches/freerdp-0004-avd-shortpath-managed.patch
 
   # ---- Teams call-optimization add-in (freerdp-teams-redir) --------------
   # Unofficial FreeRDP 3 DVC plugin: runs Teams call media on the LOCAL

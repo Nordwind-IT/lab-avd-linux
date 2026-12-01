@@ -1,0 +1,1082 @@
+From 533fa8d99a4b1ef2f462838cdd37faa30e541416 Mon Sep 17 00:00:00 2001
+From: Nordwind Lab <lab@invalid>
+Date: Tue, 1 Dec 2026 16:07:40 +0100
+Subject: [PATCH] core: try RDP Shortpath for managed networks behind the ARM
+ gateway
+
+When the main connection goes through the ARM (AVD) gateway, do not decline
+a reliable UDP multitransport request right away. Try the session host
+directly instead: addresses from the request payload, then the private
+addresses of azureInstanceNetworkMetadata, port 3390, or the list in
+FREERDP_SHORTPATH_TARGET. Each candidate gets 3 s; when none sets up the
+tunnel the request is declined as before and the session stays on TCP.
+FREERDP_SHORTPATH=0 restores the old behaviour.
+
+The SYN carries a correlation id like the Windows client's, and every step
+is logged at INFO with the prefix 'shortpath:'.
+---
+ libfreerdp/core/gateway/arm.c    |  17 +
+ libfreerdp/core/multitransport.c | 643 ++++++++++++++++++++++++++++++-
+ libfreerdp/core/rdpemt.c         |  98 ++++-
+ libfreerdp/core/rdpemt.h         |  12 +
+ libfreerdp/core/rdpudp.c         |  23 +-
+ libfreerdp/core/rdpudp.h         |   4 +
+ 6 files changed, 788 insertions(+), 9 deletions(-)
+
+diff --git a/libfreerdp/core/gateway/arm.c b/libfreerdp/core/gateway/arm.c
+index b15bb12..625649f 100644
+--- a/libfreerdp/core/gateway/arm.c
++++ b/libfreerdp/core/gateway/arm.c
+@@ -1119,7 +1119,24 @@ static BOOL arm_fill_gateway_parameters(rdpArm* arm, const char* message, size_t
+ 				           "error when treating azureInstanceNetworkMetadata");
+ 				goto fail;
+ 			}
++
++			/* RDP Shortpath for managed networks dials the private ones of these */
++			const UINT32 count =
++			    freerdp_settings_get_uint32(settings, FreeRDP_TargetNetAddressCount);
++			WLog_Print(arm->log, WLOG_INFO,
++			           "shortpath: azureInstanceNetworkMetadata gave %" PRIu32 " address(es)",
++			           count);
++			for (UINT32 x = 0; x < count; x++)
++			{
++				const char* address =
++				    freerdp_settings_get_pointer_array(settings, FreeRDP_TargetNetAddresses, x);
++				WLog_Print(arm->log, WLOG_INFO, "shortpath: ARM TargetNetAddress[%" PRIu32 "] %s",
++				           x, address ? address : "(none)");
++			}
+ 		}
++		else
++			WLog_Print(arm->log, WLOG_INFO,
++			           "shortpath: the ARM response has no azureInstanceNetworkMetadata");
+ 	}
+ 
+ 	/* redirectedServerCert */
+diff --git a/libfreerdp/core/multitransport.c b/libfreerdp/core/multitransport.c
+index c898746..326039c 100644
+--- a/libfreerdp/core/multitransport.c
++++ b/libfreerdp/core/multitransport.c
+@@ -17,8 +17,15 @@
+  * limitations under the License.
+  */
+ 
++#include <ctype.h>
++
+ #include <winpr/assert.h>
+ #include <winpr/collections.h>
++#include <winpr/environment.h>
++#include <winpr/json.h>
++#include <winpr/print.h>
++#include <winpr/rpc.h>
++#include <winpr/string.h>
+ #include <winpr/synch.h>
+ #include <winpr/winsock.h>
+ #include <freerdp/config.h>
+@@ -55,6 +62,23 @@ typedef struct
+ 	size_t length;
+ } mt_event;
+ 
++/* RDP Shortpath for managed networks: the session host listens for reliable UDP on this port
++ * unless told otherwise. */
++#define SHORTPATH_DEFAULT_PORT 3390
++#define SHORTPATH_MAX_CANDIDATES 8
++/* Per candidate, from the first SYN until the server accepts the tunnel. */
++#define SHORTPATH_CANDIDATE_TIMEOUT_MS 3000
++/* Payload bytes logged at most */
++#define SHORTPATH_LOG_MAX 2048
++
++typedef struct
++{
++	struct sockaddr_storage address;
++	size_t length;
++	char name[96]; /* printable address and port */
++	const char* source;
++} shortpath_candidate;
++
+ struct rdp_multitransport
+ {
+ 	rdpRdp* rdp;
+@@ -89,6 +113,20 @@ struct rdp_multitransport
+ 	/* Set by the tunnel thread when it could not queue an event, received data that was
+ 	 * acknowledged to the server already among them. Accessed with Interlocked functions. */
+ 	LONG tunnelEventLost;
++
++	/* RDP Shortpath for managed networks, main loop thread only: with an ARM gateway the
++	 * tunnel goes straight to the session host, trying one candidate address after the other.
++	 * requestPayload points into the Initiate Multitransport Request while it is handled. */
++	const BYTE* requestPayload;
++	size_t requestPayloadLength;
++	shortpath_candidate candidates[SHORTPATH_MAX_CANDIDATES];
++	size_t candidateCount;
++	size_t candidateNext;
++	BOOL shortpathPending;
++	BOOL shortpathInUse;
++	UINT32 shortpathReqId;
++	BYTE shortpathCookie[RDPUDP_COOKIE_LEN];
++	BYTE shortpathCorrelationId[16];
+ };
+ 
+ enum
+@@ -100,6 +138,54 @@ enum
+ 
+ #define TAG FREERDP_TAG("core.multitransport")
+ 
++/* Shortpath diagnostics: what the server sent with the request, the security cookie excluded.
++ * A 2 byte field of 0 followed by JSON was seen with AVD over a gateway (FreeRDP PR #9093). */
++static void multitransport_log_request(UINT32 requestId, UINT16 protocol, UINT16 reserved,
++                                       const BYTE* payload, size_t length)
++{
++	WINPR_ASSERT(payload || (length == 0));
++
++	WLog_INFO(TAG,
++	          "shortpath: Initiate Multitransport Request: requestId %" PRIu32
++	          ", protocol 0x%04" PRIx16 ", reserved 0x%04" PRIx16 ", %" PRIuz
++	          " bytes follow the security cookie",
++	          requestId, protocol, reserved, length);
++	if (length == 0)
++		return;
++
++	size_t start = 0;
++	while ((start < length) && (payload[start] == 0))
++		start++;
++	size_t end = length;
++	while ((end > start) && (payload[end - 1] == 0))
++		end--;
++
++	const size_t textLength = MIN(end - start, SHORTPATH_LOG_MAX);
++	BOOL printable = (textLength > 0);
++	for (size_t x = 0; printable && (x < textLength); x++)
++	{
++		const BYTE c = payload[start + x];
++		if (((c < 0x20) || (c > 0x7E)) && (c != '\t') && (c != '\r') && (c != '\n'))
++			printable = FALSE;
++	}
++
++	if (printable)
++	{
++		WLog_INFO(TAG,
++		          "shortpath: request payload as text (%" PRIuz " leading and %" PRIuz
++		          " trailing zero bytes skipped%s): %.*s",
++		          start, length - end, (end - start > textLength) ? ", truncated" : "",
++		          WINPR_ASSERTING_INT_CAST(int, textLength), (const char*)&payload[start]);
++		return;
++	}
++
++	const size_t hexLength = MIN(length, SHORTPATH_LOG_MAX / 2);
++	char* hex = winpr_BinToHexString(payload, hexLength, TRUE);
++	WLog_INFO(TAG, "shortpath: request payload as hex%s: %s",
++	          (length > hexLength) ? " (truncated)" : "", hex ? hex : "(out of memory)");
++	free(hex);
++}
++
+ state_run_t multitransport_recv_request(rdpMultitransport* multi, wStream* s)
+ {
+ 	WINPR_ASSERT(multi);
+@@ -124,6 +210,12 @@ state_run_t multitransport_recv_request(rdpMultitransport* multi, wStream* s)
+ 	Stream_Read_UINT16(s, reserved);       /* reserved (2 bytes) */
+ 	cookie = Stream_ConstPointer(s);
+ 	Stream_Seek(s, RDPUDP_COOKIE_LEN); /* securityCookie (16 bytes) */
++
++	/* the cookie is never logged */
++	const BYTE* payload = Stream_ConstPointer(s);
++	const size_t payloadLength = Stream_GetRemainingLength(s);
++	multitransport_log_request(requestId, requestedProto, reserved, payload, payloadLength);
++
+ 	if (reserved != 0)
+ 	{
+ 		/*
+@@ -142,7 +234,12 @@ state_run_t multitransport_recv_request(rdpMultitransport* multi, wStream* s)
+ 	}
+ 
+ 	WINPR_ASSERT(multi->MtRequest);
+-	return multi->MtRequest(multi, requestId, requestedProto, cookie);
++	multi->requestPayload = (payloadLength > 0) ? payload : nullptr;
++	multi->requestPayloadLength = payloadLength;
++	const state_run_t rc = multi->MtRequest(multi, requestId, requestedProto, cookie);
++	multi->requestPayload = nullptr;
++	multi->requestPayloadLength = 0;
++	return rc;
+ }
+ 
+ WINPR_ATTR_NODISCARD
+@@ -371,6 +468,516 @@ static BOOL multitransport_resolve_server(const rdpSettings* settings,
+ 	return rc;
+ }
+ 
++/* ------------------------------------------------------------------------------------------ */
++/* RDP Shortpath for managed networks                                                         */
++/*                                                                                            */
++/* Behind the ARM (AVD) gateway the TCP peer is the gateway, but the session host itself      */
++/* listens for reliable UDP on its own addresses, port 3390 by default. The tunnel is set up  */
++/* exactly like the one to a directly connected server, only to an address found elsewhere.   */
++/* Every step logs a line starting with "shortpath:"; when nothing works the request is       */
++/* declined as before and the session stays on TCP.                                           */
++/* ------------------------------------------------------------------------------------------ */
++
++static void shortpath_clear(rdpMultitransport* multi)
++{
++	WINPR_ASSERT(multi);
++	multi->shortpathPending = FALSE;
++	multi->candidateCount = 0;
++	multi->candidateNext = 0;
++	memset(multi->shortpathCookie, 0, sizeof(multi->shortpathCookie));
++}
++
++WINPR_ATTR_MALLOC(free, 1)
++WINPR_ATTR_NODISCARD
++static char* shortpath_getenv(const char* name)
++{
++	WINPR_ASSERT(name);
++
++	const DWORD length = GetEnvironmentVariableA(name, nullptr, 0);
++	if (length == 0)
++		return nullptr;
++	char* value = calloc(length, sizeof(char));
++	if (!value)
++		return nullptr;
++	if (GetEnvironmentVariableA(name, value, length) != length - 1)
++	{
++		free(value);
++		return nullptr;
++	}
++	return value;
++}
++
++/* RFC 1918, RFC 6598 (shared address space) and IPv6 unique local addresses */
++WINPR_ATTR_NODISCARD
++static BOOL shortpath_is_private(const struct sockaddr_storage* address)
++{
++	WINPR_ASSERT(address);
++
++	if (address->ss_family == AF_INET)
++	{
++		struct sockaddr_in in = WINPR_C_ARRAY_INIT;
++		memcpy(&in, address, sizeof(in));
++		BYTE b[4] = WINPR_C_ARRAY_INIT;
++		memcpy(b, &in.sin_addr, sizeof(b));
++		return (b[0] == 10) || ((b[0] == 172) && ((b[1] & 0xF0) == 16)) ||
++		       ((b[0] == 192) && (b[1] == 168)) || ((b[0] == 100) && ((b[1] & 0xC0) == 64));
++	}
++	if (address->ss_family == AF_INET6)
++	{
++		struct sockaddr_in6 in6 = WINPR_C_ARRAY_INIT;
++		memcpy(&in6, address, sizeof(in6));
++		return (in6.sin6_addr.s6_addr[0] & 0xFE) == 0xFC;
++	}
++	return FALSE;
++}
++
++/* Parses a numeric "address", "address:port", "[v6address]" or "[v6address]:port". Names are
++ * not resolved: this runs on the thread of the main loop. */
++WINPR_ATTR_NODISCARD
++static BOOL shortpath_parse_endpoint(const char* text, size_t length, UINT16 defaultPort,
++                                     shortpath_candidate* candidate)
++{
++	WINPR_ASSERT(text);
++	WINPR_ASSERT(candidate);
++
++	while ((length > 0) && isspace((unsigned char)text[0]))
++	{
++		text++;
++		length--;
++	}
++	while ((length > 0) && isspace((unsigned char)text[length - 1]))
++		length--;
++	if (length == 0)
++		return FALSE;
++
++	const char* host = text;
++	size_t hostLength = length;
++	const char* port = nullptr;
++	size_t portLength = 0;
++	if (text[0] == '[')
++	{
++		const char* end = memchr(text, ']', length);
++		if (!end)
++			return FALSE;
++		host = &text[1];
++		hostLength = WINPR_ASSERTING_INT_CAST(size_t, end - host);
++		const size_t rest = length - hostLength - 2;
++		if (rest > 0)
++		{
++			if (end[1] != ':')
++				return FALSE;
++			port = &end[2];
++			portLength = rest - 1;
++		}
++	}
++	else
++	{
++		const char* colon = memchr(text, ':', length);
++		if (colon && !memchr(&colon[1], ':', length - (size_t)(colon - text) - 1))
++		{
++			hostLength = WINPR_ASSERTING_INT_CAST(size_t, colon - text);
++			port = &colon[1];
++			portLength = length - hostLength - 1;
++		}
++	}
++
++	UINT32 portValue = defaultPort;
++	if (port)
++	{
++		if ((portLength == 0) || (portLength > 5))
++			return FALSE;
++		portValue = 0;
++		for (size_t x = 0; x < portLength; x++)
++		{
++			if (!isdigit((unsigned char)port[x]))
++				return FALSE;
++			portValue = portValue * 10 + (UINT32)(port[x] - '0');
++		}
++		if ((portValue == 0) || (portValue > UINT16_MAX))
++			return FALSE;
++	}
++
++	char hostString[64] = WINPR_C_ARRAY_INIT;
++	if ((hostLength == 0) || (hostLength >= sizeof(hostString)))
++		return FALSE;
++	memcpy(hostString, host, hostLength);
++	char portString[8] = WINPR_C_ARRAY_INIT;
++	(void)_snprintf(portString, sizeof(portString), "%" PRIu32, portValue);
++
++	struct addrinfo hints = WINPR_C_ARRAY_INIT;
++	hints.ai_family = AF_UNSPEC;
++	hints.ai_socktype = SOCK_DGRAM;
++	hints.ai_flags = AI_NUMERICHOST;
++#if defined(AI_NUMERICSERV)
++	hints.ai_flags |= AI_NUMERICSERV;
++#endif
++	struct addrinfo* result = nullptr;
++	if ((getaddrinfo(hostString, portString, &hints, &result) != 0) || !result)
++		return FALSE;
++
++	BOOL rc = FALSE;
++	if (result->ai_addrlen <= sizeof(candidate->address))
++	{
++		memcpy(&candidate->address, result->ai_addr, result->ai_addrlen);
++		candidate->length = result->ai_addrlen;
++		char numeric[INET6_ADDRSTRLEN] = WINPR_C_ARRAY_INIT;
++		if (getnameinfo(result->ai_addr, (socklen_t)result->ai_addrlen, numeric, sizeof(numeric),
++		                nullptr, 0, NI_NUMERICHOST) != 0)
++			(void)_snprintf(numeric, sizeof(numeric), "%s", hostString);
++		(void)_snprintf(candidate->name, sizeof(candidate->name),
++		                (result->ai_family == AF_INET6) ? "[%s]:%" PRIu32 : "%s:%" PRIu32, numeric,
++		                portValue);
++		rc = TRUE;
++	}
++	freeaddrinfo(result);
++	return rc;
++}
++
++static void shortpath_add_candidate(rdpMultitransport* multi, const char* text, size_t length,
++                                    UINT16 defaultPort, const char* source, BOOL privateOnly)
++{
++	WINPR_ASSERT(multi);
++	WINPR_ASSERT(text);
++	WINPR_ASSERT(source);
++
++	const int shown = WINPR_ASSERTING_INT_CAST(int, MIN(length, 64));
++	shortpath_candidate candidate = WINPR_C_ARRAY_INIT;
++	if (!shortpath_parse_endpoint(text, length, defaultPort, &candidate))
++	{
++		WLog_INFO(TAG, "shortpath: ignoring '%.*s' from %s, not a numeric address[:port]", shown,
++		          text, source);
++		return;
++	}
++	if (privateOnly && !shortpath_is_private(&candidate.address))
++	{
++		WLog_INFO(TAG,
++		          "shortpath: skipping %s from %s, not a private address (managed networks only)",
++		          candidate.name, source);
++		return;
++	}
++	for (size_t x = 0; x < multi->candidateCount; x++)
++	{
++		const shortpath_candidate* other = &multi->candidates[x];
++		if ((other->length == candidate.length) &&
++		    (memcmp(&other->address, &candidate.address, candidate.length) == 0))
++		{
++			WLog_INFO(TAG, "shortpath: %s from %s is already candidate #%" PRIuz, candidate.name,
++			          source, x + 1);
++			return;
++		}
++	}
++	if (multi->candidateCount >= ARRAYSIZE(multi->candidates))
++	{
++		WLog_INFO(TAG, "shortpath: dropping %s from %s, already %" PRIuz " candidates",
++		          candidate.name, source, multi->candidateCount);
++		return;
++	}
++
++	candidate.source = source;
++	multi->candidates[multi->candidateCount++] = candidate;
++	WLog_INFO(TAG, "shortpath: candidate #%" PRIuz " is %s (source: %s)", multi->candidateCount,
++	          candidate.name, source);
++}
++
++/* FREERDP_SHORTPATH_TARGET: "address[:port]", comma separated */
++static void shortpath_candidates_from_list(rdpMultitransport* multi, const char* list,
++                                           const char* source)
++{
++	WINPR_ASSERT(multi);
++	WINPR_ASSERT(list);
++
++	const char* start = list;
++	while (*start)
++	{
++		const char* end = strchr(start, ',');
++		const size_t length = end ? (size_t)(end - start) : strlen(start);
++		if (length > 0)
++			shortpath_add_candidate(multi, start, length, SHORTPATH_DEFAULT_PORT, source, FALSE);
++		if (!end)
++			break;
++		start = &end[1];
++	}
++}
++
++WINPR_ATTR_NODISCARD
++static BOOL shortpath_is_address_char(char c)
++{
++	return isxdigit((unsigned char)c) || (c == '.') || (c == ':') || (c == '[') || (c == ']');
++}
++
++/* The payload's format is not documented: every token that looks like an IPv4 address (with an
++ * optional :port) or like an IPv6 address becomes a candidate, a "port" field names the port
++ * of all of them. Whatever is found or ignored is logged. */
++static void shortpath_candidates_from_payload(rdpMultitransport* multi)
++{
++	WINPR_ASSERT(multi);
++
++	const char* text = (const char*)multi->requestPayload;
++	const size_t length = multi->requestPayloadLength;
++	if (!text || (length == 0))
++	{
++		WLog_INFO(TAG, "shortpath: the request carries no payload, no addresses from there");
++		return;
++	}
++
++	size_t jsonStart = 0;
++	while ((jsonStart < length) && (text[jsonStart] != '{') && (text[jsonStart] != '['))
++		jsonStart++;
++	if (jsonStart < length)
++	{
++		WINPR_JSON* json = WINPR_JSON_ParseWithLength(&text[jsonStart], length - jsonStart);
++		WLog_INFO(TAG, "shortpath: the request payload %s JSON from offset %" PRIuz,
++		          json ? "parses as" : "does not parse as", jsonStart);
++		WINPR_JSON_Delete(json);
++	}
++	else
++		WLog_INFO(TAG, "shortpath: the request payload holds no JSON object or array");
++
++	UINT16 port = SHORTPATH_DEFAULT_PORT;
++	for (size_t x = 0; x + 4 <= length; x++)
++	{
++		if (_strnicmp(&text[x], "port", 4) != 0)
++			continue;
++		size_t y = x + 4;
++		while ((y < length) && strchr("\"' \t:=", text[y]) && (text[y] != '\0'))
++			y++;
++		UINT32 value = 0;
++		size_t digits = 0;
++		while ((y < length) && isdigit((unsigned char)text[y]) && (digits < 6))
++		{
++			value = value * 10 + (UINT32)(text[y] - '0');
++			y++;
++			digits++;
++		}
++		if ((digits > 0) && (value > 0) && (value <= UINT16_MAX))
++		{
++			port = (UINT16)value;
++			WLog_INFO(TAG, "shortpath: the request payload names port %" PRIu16
++			               " at offset %" PRIuz,
++			          port, x);
++			break;
++		}
++	}
++
++	size_t tokens = 0;
++	for (size_t x = 0; x < length;)
++	{
++		if (!shortpath_is_address_char(text[x]))
++		{
++			x++;
++			continue;
++		}
++		size_t end = x;
++		size_t dots = 0;
++		size_t colons = 0;
++		while ((end < length) && shortpath_is_address_char(text[end]))
++		{
++			if (text[end] == '.')
++				dots++;
++			else if (text[end] == ':')
++				colons++;
++			end++;
++		}
++		if (((dots == 3) && (colons <= 1)) || ((dots == 0) && (colons >= 2)))
++		{
++			tokens++;
++			shortpath_add_candidate(multi, &text[x], end - x, port, "request payload", FALSE);
++		}
++		x = end;
++	}
++	if (tokens == 0)
++		WLog_INFO(TAG, "shortpath: no address found in the request payload");
++}
++
++/* arm.c stores the public and private addresses of azureInstanceNetworkMetadata there. */
++static void shortpath_candidates_from_arm(rdpMultitransport* multi)
++{
++	WINPR_ASSERT(multi);
++	const rdpSettings* settings = multi->rdp->settings;
++	WINPR_ASSERT(settings);
++
++	const UINT32 count = freerdp_settings_get_uint32(settings, FreeRDP_TargetNetAddressCount);
++	WLog_INFO(TAG, "shortpath: %" PRIu32 " TargetNetAddresses (ARM azureInstanceNetworkMetadata)",
++	          count);
++	for (UINT32 x = 0; x < count; x++)
++	{
++		const char* address =
++		    freerdp_settings_get_pointer_array(settings, FreeRDP_TargetNetAddresses, x);
++		if (!address)
++			continue;
++		shortpath_add_candidate(multi, address, strlen(address), SHORTPATH_DEFAULT_PORT,
++		                        "ARM azureInstanceNetworkMetadata private address", TRUE);
++	}
++}
++
++/* [MS-RDPEUDP] RDPUDP_CORRELATION_ID_PAYLOAD: Windows clients send one in the SYN to a session
++ * host. The connection's correlation id when there is one, a random one otherwise, with the
++ * byte values RDP_NEG_CORRELATION_INFO rules out replaced. */
++static void shortpath_make_correlation_id(rdpMultitransport* multi)
++{
++	WINPR_ASSERT(multi);
++	const rdpSettings* settings = multi->rdp->settings;
++	WINPR_ASSERT(settings);
++
++	BYTE* id = multi->shortpathCorrelationId;
++	const char* source = "random";
++	const char* configured = freerdp_settings_get_string(settings, FreeRDP_CorrelationId);
++	GUID guid = WINPR_C_ARRAY_INIT;
++	char buffer[64] = WINPR_C_ARRAY_INIT;
++	if (configured)
++		(void)_snprintf(buffer, sizeof(buffer), "%s", configured);
++	if (configured && (UuidFromStringA(buffer, &guid) == RPC_S_OK))
++	{
++		memcpy(id, &guid, sizeof(guid));
++		source = "FreeRDP_CorrelationId";
++	}
++	else if (winpr_RAND(id, sizeof(multi->shortpathCorrelationId)) < 0)
++		memset(id, 0x42, sizeof(multi->shortpathCorrelationId));
++
++	if ((id[0] == 0x00) || (id[0] == 0xF4))
++		id[0] = 0x01;
++	for (size_t x = 0; x < sizeof(multi->shortpathCorrelationId); x++)
++	{
++		if (id[x] == 0x0D)
++			id[x] = 0x0E;
++	}
++	WLog_INFO(TAG, "shortpath: SYN correlation id from %s (%s)", source,
++	          configured ? configured : "no FreeRDP_CorrelationId set");
++}
++
++/* Starts the tunnel to the next candidate that can be started. */
++WINPR_ATTR_NODISCARD
++static BOOL shortpath_try_next(rdpMultitransport* multi)
++{
++	WINPR_ASSERT(multi);
++	rdpRdp* rdp = multi->rdp;
++	WINPR_ASSERT(rdp);
++
++	const BYTE* publicKey = nullptr;
++	DWORD publicKeyLength = 0;
++	if (!transport_get_public_key(rdp->transport, &publicKey, &publicKeyLength) || !publicKey ||
++	    (publicKeyLength == 0))
++	{
++		WLog_INFO(TAG, "shortpath: the main connection has no TLS public key to check against");
++		return FALSE;
++	}
++
++	while (multi->candidateNext < multi->candidateCount)
++	{
++		const size_t index = multi->candidateNext++;
++		const shortpath_candidate* candidate = &multi->candidates[index];
++		WLog_INFO(TAG,
++		          "shortpath: trying candidate #%" PRIuz "/%" PRIuz " %s (source: %s) for request "
++		          "%" PRIu32 ", timeout %" PRIu32 " ms",
++		          index + 1, multi->candidateCount, candidate->name, candidate->source,
++		          multi->shortpathReqId, (UINT32)SHORTPATH_CANDIDATE_TIMEOUT_MS);
++
++		rdpEmt* emt = rdpemt_new(WLog_Get(TAG), multi->shortpathReqId, multi->shortpathCookie,
++		                         freerdp_settings_get_string(rdp->settings, FreeRDP_ServerHostname),
++		                         publicKey, publicKeyLength, multitransport_tunnel_event, multi);
++		if (!emt)
++		{
++			WLog_WARN(TAG, "shortpath: could not create a tunnel for %s", candidate->name);
++			continue;
++		}
++		rdpemt_set_shortpath(emt, SHORTPATH_CANDIDATE_TIMEOUT_MS, multi->shortpathCorrelationId);
++
++		EnterCriticalSection(&multi->lock);
++		multi->reliable = emt;
++		multi->reliableState = FREERDP_MULTITRANSPORT_TUNNEL_PENDING;
++		multi->reliableResponseSent = FALSE;
++		LeaveCriticalSection(&multi->lock);
++
++		if (rdpemt_start(emt, (const struct sockaddr*)&candidate->address, candidate->length))
++			return TRUE;
++
++		EnterCriticalSection(&multi->lock);
++		multi->reliable = nullptr;
++		multi->reliableState = FREERDP_MULTITRANSPORT_TUNNEL_NONE;
++		LeaveCriticalSection(&multi->lock);
++		rdpemt_free(emt);
++		WLog_INFO(TAG, "shortpath: candidate %s could not be started", candidate->name);
++	}
++	return FALSE;
++}
++
++WINPR_ATTR_NODISCARD
++static BOOL shortpath_wanted(rdpMultitransport* multi)
++{
++	WINPR_ASSERT(multi);
++	const rdpSettings* settings = multi->rdp->settings;
++
++	if (!freerdp_settings_get_bool(settings, FreeRDP_GatewayArmTransport))
++	{
++		WLog_INFO(TAG, "shortpath: not attempted, the gateway is not the ARM (AVD) gateway");
++		return FALSE;
++	}
++
++	char* env = shortpath_getenv("FREERDP_SHORTPATH");
++	const BOOL disabled = env && (strcmp(env, "0") == 0);
++	free(env);
++	if (disabled)
++	{
++		WLog_INFO(TAG, "shortpath: disabled by FREERDP_SHORTPATH=0");
++		return FALSE;
++	}
++	return TRUE;
++}
++
++/* Answers the request like the code without shortpath when no candidate can be started. Later
++ * failures come back as MT_EVENT_FAILED, see multitransport_handle_event. */
++WINPR_ATTR_NODISCARD
++static state_run_t shortpath_start(rdpMultitransport* multi, UINT32 reqId, const BYTE* cookie)
++{
++	WINPR_ASSERT(multi);
++	WINPR_ASSERT(cookie);
++
++	WLog_INFO(TAG,
++	          "shortpath: request %" PRIu32 " arrived through the ARM gateway, looking for a "
++	          "direct reliable UDP path to the session host",
++	          reqId);
++	shortpath_clear(multi);
++
++	char* target = shortpath_getenv("FREERDP_SHORTPATH_TARGET");
++	if (target && (strlen(target) > 0))
++	{
++		WLog_INFO(TAG,
++		          "shortpath: FREERDP_SHORTPATH_TARGET=%s replaces the discovered candidates",
++		          target);
++		shortpath_candidates_from_list(multi, target, "FREERDP_SHORTPATH_TARGET");
++	}
++	else
++	{
++		shortpath_candidates_from_payload(multi);
++		shortpath_candidates_from_arm(multi);
++	}
++	free(target);
++
++	if (multi->candidateCount == 0)
++	{
++		WLog_INFO(TAG,
++		          "shortpath: outcome: no candidate address, declining request %" PRIu32
++		          ", the session stays on TCP",
++		          reqId);
++		return multitransport_decline(multi, reqId);
++	}
++
++	multi->shortpathReqId = reqId;
++	memcpy(multi->shortpathCookie, cookie, sizeof(multi->shortpathCookie));
++	shortpath_make_correlation_id(multi);
++	multi->shortpathPending = TRUE;
++	if (!shortpath_try_next(multi))
++	{
++		WLog_INFO(TAG,
++		          "shortpath: outcome: no candidate could be started, declining request %" PRIu32
++		          ", the session stays on TCP",
++		          reqId);
++		shortpath_clear(multi);
++		return multitransport_decline(multi, reqId);
++	}
++	return STATE_RUN_SUCCESS;
++}
++
+ WINPR_ATTR_NODISCARD
+ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT32 reqId,
+                                                  UINT16 reqProto, const BYTE* cookie)
+@@ -432,6 +1039,8 @@ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT3
+ 	const TRANSPORT_LAYER layer = transport_get_layer(rdp->transport);
+ 	if ((layer == TRANSPORT_LAYER_TSG) || (layer == TRANSPORT_LAYER_TSG_TLS))
+ 	{
++		if (shortpath_wanted(multi))
++			return shortpath_start(multi, reqId, cookie);
+ 		WLog_INFO(TAG, "declining UDP, the main connection goes through a gateway");
+ 		return multitransport_decline(multi, reqId);
+ 	}
+@@ -562,6 +1171,20 @@ static BOOL multitransport_handle_event(rdpMultitransport* multi, mt_event* ev)
+ 
+ 			/* [MS-RDPBCGR] 2.2.15.2: S_OK only goes to a server that does Soft-Sync. Without
+ 			 * it, success is not reported at all. */
++			if (multi->shortpathPending)
++			{
++				const size_t index = multi->candidateNext - 1;
++				WLog_INFO(TAG,
++				          "shortpath: outcome: SUCCESS, request %" PRIu32
++				          " uses the direct UDP tunnel to %s (source: %s)%s",
++				          reqId, multi->candidates[index].name, multi->candidates[index].source,
++				          multitransport_soft_sync(multi)
++				              ? ", sending S_OK, the server moves the channels (Soft-Sync)"
++				              : ", the server does not do Soft-Sync, no response is sent");
++				shortpath_clear(multi);
++				multi->shortpathInUse = TRUE;
++			}
++
+ 			if (multitransport_soft_sync(multi))
+ 			{
+ 				if (!multitransport_client_send_response(multi, reqId, S_OK))
+@@ -598,12 +1221,28 @@ static BOOL multitransport_handle_event(rdpMultitransport* multi, mt_event* ev)
+ 			 * transport, and the client reconnects. */
+ 			if (wasReady)
+ 			{
++				if (multi->shortpathInUse)
++					WLog_WARN(TAG, "shortpath: the direct UDP tunnel broke down while in use");
+ 				WLog_WARN(TAG, "the UDP tunnel broke down, ending the connection");
+ 				multi->endedConnection = TRUE;
+ 				freerdp_set_last_error_if_not(multi->rdp->context,
+ 				                              FREERDP_ERROR_CONNECT_TRANSPORT_FAILED);
+ 				return FALSE;
+ 			}
++			if (!responseSent && multi->shortpathPending)
++			{
++				const size_t index = multi->candidateNext - 1;
++				WLog_INFO(TAG, "shortpath: candidate #%" PRIuz " %s failed", index + 1,
++				          multi->candidates[index].name);
++				if (shortpath_try_next(multi))
++					return TRUE;
++				WLog_INFO(TAG,
++				          "shortpath: outcome: all %" PRIuz
++				          " candidate(s) failed, declining request %" PRIu32
++				          ", the session stays on TCP",
++				          multi->candidateCount, reqId);
++				shortpath_clear(multi);
++			}
+ 			if (!responseSent)
+ 			{
+ 				if (!multitransport_client_send_response(multi, reqId, E_ABORT))
+@@ -716,6 +1355,8 @@ void multitransport_reset(rdpMultitransport* multi)
+ 	multi->reliableResponseSent = FALSE;
+ 	LeaveCriticalSection(&multi->lock);
+ 	multi->endedConnection = FALSE;
++	shortpath_clear(multi);
++	multi->shortpathInUse = FALSE;
+ 
+ 	rdpemt_free(emt);
+ 	if (multi->events)
+diff --git a/libfreerdp/core/rdpemt.c b/libfreerdp/core/rdpemt.c
+index 1be60d8..c0e08ad 100644
+--- a/libfreerdp/core/rdpemt.c
++++ b/libfreerdp/core/rdpemt.c
+@@ -22,12 +22,14 @@
+ #include <winpr/assert.h>
+ #include <winpr/cast.h>
+ #include <winpr/crt.h>
++#include <winpr/crypto.h>
+ #include <winpr/interlocked.h>
+ #include <winpr/synch.h>
+ #include <winpr/thread.h>
+ #include <winpr/sysinfo.h>
+ #include <winpr/winsock.h>
+ #include <winpr/stream.h>
++#include <winpr/print.h>
+ 
+ #if !defined(_WIN32)
+ #if defined(WINPR_HAVE_POLL_H)
+@@ -101,6 +103,11 @@ struct rdp_emt
+ 	BOOL failed;
+ 	UINT64 started;
+ 
++	/* Shortpath: the tunnel goes straight to a session host behind a gateway. Every setup step
++	 * is logged at INFO, and the setup gets setupTimeout instead of RDPEMT_SETUP_TIMEOUT_MS. */
++	BOOL shortpath;
++	UINT64 setupTimeout;
++
+ 	/* TLS output not yet on the connection, and plaintext not yet parsed into tunnel PDUs;
+ 	 * the position of each is how much they hold */
+ 	wStream* out;
+@@ -130,7 +137,8 @@ static void emt_fail(rdpEmt* emt, const char* why)
+ 		return;
+ 	emt->failed = TRUE;
+ 	emt->ready = FALSE;
+-	WLog_Print(emt->log, WLOG_WARN, "UDP multitransport tunnel failed: %s", why);
++	WLog_Print(emt->log, WLOG_WARN, "%sUDP multitransport tunnel failed: %s",
++	           emt->shortpath ? "shortpath: " : "", why);
+ 	emt->callback(emt->custom, emt, RDPEMT_EVENT_FAILED, nullptr, 0);
+ }
+ 
+@@ -305,8 +313,9 @@ static BOOL emt_send_create_request(rdpEmt* emt)
+ 	Stream_Write_UINT32(s, 0);                         /* Reserved */
+ 	Stream_Write(s, emt->cookie, sizeof(emt->cookie)); /* SecurityCookie */
+ 
+-	WLog_Print(emt->log, WLOG_DEBUG, "sending Tunnel Create Request for request id %" PRIu32,
+-	           emt->requestId);
++	WLog_Print(emt->log, emt->shortpath ? WLOG_INFO : WLOG_DEBUG,
++	           "%ssending Tunnel Create Request for request id %" PRIu32,
++	           emt->shortpath ? "shortpath: " : "", emt->requestId);
+ 	return emt_write_pdu(emt, RDPTUNNEL_ACTION_CREATEREQUEST, nullptr, 0, Stream_Buffer(s),
+ 	                     Stream_GetPosition(s));
+ }
+@@ -337,6 +346,30 @@ static BOOL emt_verify_peer(rdpEmt* emt)
+ 		WLog_Print(emt->log, WLOG_WARN,
+ 		           "the tunnel's TLS certificate differs from the main connection's");
+ 
++	if (emt->shortpath)
++	{
++		/* No check is relaxed for shortpath, this only says which keys were compared. */
++		char subject[256] = WINPR_C_ARRAY_INIT;
++		(void)X509_NAME_oneline(X509_get_subject_name(x509), subject, sizeof(subject));
++		char tunnelHash[32 * 2 + 1] = WINPR_C_ARRAY_INIT;
++		char mainHash[32 * 2 + 1] = WINPR_C_ARRAY_INIT;
++		BYTE digest[32] = WINPR_C_ARRAY_INIT;
++		if (key && winpr_Digest(WINPR_MD_SHA256, key, keyLength, digest, sizeof(digest)))
++			(void)winpr_BinToHexStringBuffer(digest, sizeof(digest), tunnelHash,
++			                                 sizeof(tunnelHash), FALSE);
++		if (winpr_Digest(WINPR_MD_SHA256, emt->publicKey, emt->publicKeyLength, digest,
++		                 sizeof(digest)))
++			(void)winpr_BinToHexStringBuffer(digest, sizeof(digest), mainHash, sizeof(mainHash),
++			                                 FALSE);
++		WLog_Print(emt->log, rc ? WLOG_INFO : WLOG_WARN,
++		           "shortpath: TLS certificate check %s: tunnel subject '%s', tunnel key sha256 %s "
++		           "(%" PRIu32 " bytes), main connection key sha256 %s (%" PRIuz " bytes)%s",
++		           rc ? "passed" : "FAILED", subject, tunnelHash, keyLength, mainHash,
++		           emt->publicKeyLength,
++		           rc ? "" : ", the host's UDP listener presents a different key than the TLS "
++		                     "session through the gateway; not bypassed, staying on TCP");
++	}
++
+ 	free(key);
+ 	freerdp_certificate_free(cert);
+ 	X509_free(x509);
+@@ -425,6 +458,11 @@ static BOOL emt_process_pdus(rdpEmt* emt)
+ 				}
+ 				const UINT32 hr = Stream_Get_UINT32(s); /* HrResponse */
+ 				Stream_Seek(s, payloadLength - 4);
++				if (emt->shortpath)
++					WLog_Print(emt->log, WLOG_INFO,
++					           "shortpath: Tunnel Create Response received, hrResponse 0x%08" PRIx32
++					           " after %" PRIu64 " ms",
++					           hr, GetTickCount64() - emt->started);
+ 				if (FAILED((HRESULT)hr))
+ 				{
+ 					WLog_Print(emt->log, WLOG_WARN,
+@@ -485,8 +523,10 @@ static BOOL emt_run_tls(rdpEmt* emt)
+ 		}
+ 
+ 		emt->handshakeDone = TRUE;
+-		WLog_Print(emt->log, WLOG_DEBUG, "tunnel TLS session established (%s, %s)",
+-		           SSL_get_version(emt->ssl), SSL_get_cipher_name(emt->ssl));
++		WLog_Print(emt->log, emt->shortpath ? WLOG_INFO : WLOG_DEBUG,
++		           "%stunnel TLS session established (%s, %s) after %" PRIu64 " ms",
++		           emt->shortpath ? "shortpath: " : "", SSL_get_version(emt->ssl),
++		           SSL_get_cipher_name(emt->ssl), GetTickCount64() - emt->started);
+ 		if (!emt_verify_peer(emt))
+ 		{
+ 			emt_fail(emt, "certificate mismatch");
+@@ -645,6 +685,12 @@ static BOOL emt_poll(rdpEmt* emt)
+ 
+ 	if (!emt->tlsStarted && (rdpudp_get_state(emt->udp) == RDPUDP_STATE_ESTABLISHED))
+ 	{
++		if (emt->shortpath)
++			WLog_Print(emt->log, WLOG_INFO,
++			           "shortpath: RDP-UDP handshake done after %" PRIu64
++			           " ms (version 0x%04" PRIx16 ", max payload %" PRIuz "), starting TLS",
++			           GetTickCount64() - emt->started, rdpudp_get_version(emt->udp),
++			           rdpudp_get_max_payload(emt->udp));
+ 		if (!emt_start_tls(emt))
+ 		{
+ 			log_ssl_errors(emt, "TLS setup");
+@@ -653,8 +699,15 @@ static BOOL emt_poll(rdpEmt* emt)
+ 		}
+ 	}
+ 
+-	if (!emt->ready && (GetTickCount64() - emt->started > RDPEMT_SETUP_TIMEOUT_MS))
++	if (!emt->ready && (GetTickCount64() - emt->started > emt->setupTimeout))
+ 	{
++		if (emt->shortpath)
++			WLog_Print(emt->log, WLOG_INFO,
++			           "shortpath: setup timed out after %" PRIu64
++			           " ms, RDP-UDP state %d, TLS %s",
++			           emt->setupTimeout, (int)rdpudp_get_state(emt->udp),
++			           emt->handshakeDone ? "established"
++			                              : (emt->tlsStarted ? "in handshake" : "not started"));
+ 		emt_fail(emt, "timed out");
+ 		return FALSE;
+ 	}
+@@ -712,8 +765,11 @@ static DWORD WINAPI emt_thread(LPVOID arg)
+ 	while (!emt_stopping(emt))
+ 	{
+ 		EnterCriticalSection(&emt->lock);
+-		const UINT32 timeout = rdpudp_get_timeout(emt->udp);
++		UINT32 timeout = rdpudp_get_timeout(emt->udp);
+ 		const SOCKET sockfd = rdpudp_get_socket(emt->udp);
++		/* wake up often enough for the short setup timeout of a shortpath attempt */
++		if (emt->shortpath && !emt->ready && (timeout > 250))
++			timeout = 250;
+ 		LeaveCriticalSection(&emt->lock);
+ 
+ 		emt_wait_readable(sockfd, timeout);
+@@ -750,6 +806,7 @@ rdpEmt* rdpemt_new(wLog* log, UINT32 requestId, const BYTE* cookie, const char*
+ 	memcpy(emt->cookie, cookie, sizeof(emt->cookie));
+ 	emt->callback = callback;
+ 	emt->custom = custom;
++	emt->setupTimeout = RDPEMT_SETUP_TIMEOUT_MS;
+ 	if (!InitializeCriticalSectionAndSpinCount(&emt->lock, 4000))
+ 	{
+ 		free(emt);
+@@ -813,12 +870,39 @@ BOOL rdpemt_start(rdpEmt* emt, const struct sockaddr* addr, size_t addrlen)
+ 
+ 	emt->started = GetTickCount64();
+ 	if (!rdpudp_connect(emt->udp, addr, addrlen))
++	{
++		if (emt->shortpath)
++			WLog_Print(emt->log, WLOG_INFO, "shortpath: UDP socket connect failed");
+ 		return FALSE;
++	}
++	if (emt->shortpath)
++		WLog_Print(emt->log, WLOG_INFO,
++		           "shortpath: UDP socket connected, RDP-UDP SYN handshake starts (setup timeout "
++		           "%" PRIu64 " ms)",
++		           emt->setupTimeout);
+ 
+ 	emt->thread = CreateThread(nullptr, 0, emt_thread, emt, 0, nullptr);
+ 	return emt->thread != nullptr;
+ }
+ 
++void rdpemt_set_shortpath(rdpEmt* emt, UINT32 setupTimeout, const BYTE* correlationId)
++{
++	WINPR_ASSERT(emt);
++	WINPR_ASSERT(!emt->thread);
++
++	emt->shortpath = TRUE;
++	if (setupTimeout > 0)
++		emt->setupTimeout = setupTimeout;
++	if (correlationId)
++	{
++		char hex[16 * 2 + 1] = WINPR_C_ARRAY_INIT;
++		(void)winpr_BinToHexStringBuffer(correlationId, 16, hex, sizeof(hex), FALSE);
++		WLog_Print(emt->log, WLOG_INFO,
++		           "shortpath: the SYN carries RDPUDP_FLAG_CORRELATION_ID, uCorrelationId %s", hex);
++		rdpudp_set_correlation_id(emt->udp, correlationId);
++	}
++}
++
+ void rdpemt_free(rdpEmt* emt)
+ {
+ 	if (!emt)
+diff --git a/libfreerdp/core/rdpemt.h b/libfreerdp/core/rdpemt.h
+index 5a4e875..2a50ece 100644
+--- a/libfreerdp/core/rdpemt.h
++++ b/libfreerdp/core/rdpemt.h
+@@ -76,6 +76,12 @@ FREERDP_LOCAL rdpEmt* rdpemt_new(wLog* log, UINT32 requestId, const BYTE* cookie
+ WINPR_ATTR_NODISCARD
+ FREERDP_LOCAL BOOL rdpemt_start(rdpEmt* emt, const struct sockaddr* addr, size_t addrlen);
+ 
++/** Marks a tunnel that goes straight to a session host behind a gateway (RDP Shortpath): every
++ *  setup step is logged at INFO and the setup gets setupTimeout milliseconds. A correlationId
++ *  of 16 bytes, if given, goes into the SYN. Call before rdpemt_start. */
++FREERDP_LOCAL void rdpemt_set_shortpath(rdpEmt* emt, UINT32 setupTimeout,
++                                        const BYTE* correlationId);
++
+ /** Sends one Tunnel Data PDU. Thread safe. */
+ WINPR_ATTR_NODISCARD
+ FREERDP_LOCAL BOOL rdpemt_send_data(rdpEmt* emt, const BYTE* data, size_t length);
+@@ -129,6 +135,12 @@ rdpemt_new(WINPR_ATTR_UNUSED wLog* log, WINPR_ATTR_UNUSED UINT32 requestId,
+ 	return nullptr;
+ }
+ 
++static inline void rdpemt_set_shortpath(WINPR_ATTR_UNUSED rdpEmt* emt,
++                                        WINPR_ATTR_UNUSED UINT32 setupTimeout,
++                                        WINPR_ATTR_UNUSED const BYTE* correlationId)
++{
++}
++
+ WINPR_ATTR_NODISCARD
+ static inline BOOL rdpemt_start(WINPR_ATTR_UNUSED rdpEmt* emt,
+                                 WINPR_ATTR_UNUSED const struct sockaddr* addr,
+diff --git a/libfreerdp/core/rdpudp.c b/libfreerdp/core/rdpudp.c
+index 5e30dda..c769d97 100644
+--- a/libfreerdp/core/rdpudp.c
++++ b/libfreerdp/core/rdpudp.c
+@@ -201,6 +201,8 @@ struct rdp_udp
+ 	UINT16 version;
+ 	BOOL offerV3;
+ 	BYTE cookieHash[32];
++	BOOL sendCorrelationId;
++	BYTE correlationId[16];
+ 
+ 	rdpUdpReceiveFn receive;
+ 	void* custom;
+@@ -1764,13 +1766,23 @@ static BOOL send_syn(rdpUdp* udp)
+ 	/* RDPUDP_FEC_HEADER */
+ 	Stream_Write_UINT32_BE(s, UINT32_MAX); /* snSourceAck: -1 */
+ 	Stream_Write_UINT16_BE(s, RDPUDP_RECEIVE_WINDOW);
+-	Stream_Write_UINT16_BE(s, RDPUDP_FLAG_SYN | RDPUDP_FLAG_SYNEX);
++	UINT16 synFlags = RDPUDP_FLAG_SYN | RDPUDP_FLAG_SYNEX;
++	if (udp->sendCorrelationId)
++		synFlags |= RDPUDP_FLAG_CORRELATION_ID;
++	Stream_Write_UINT16_BE(s, synFlags);
+ 
+ 	/* RDPUDP_SYNDATA_PAYLOAD */
+ 	Stream_Write_UINT32_BE(s, udp->initialSequence);
+ 	Stream_Write_UINT16_BE(s, RDPUDP_MTU); /* uUpStreamMtu */
+ 	Stream_Write_UINT16_BE(s, RDPUDP_MTU); /* uDownStreamMtu */
+ 
++	/* RDPUDP_CORRELATION_ID_PAYLOAD: uCorrelationId and 16 reserved bytes */
++	if (udp->sendCorrelationId)
++	{
++		Stream_Write(s, udp->correlationId, sizeof(udp->correlationId));
++		Stream_Zero(s, 16);
++	}
++
+ 	/* RDPUDP_SYNDATAEX_PAYLOAD */
+ 	Stream_Write_UINT16_BE(s, RDPUDP_VERSION_INFO_VALID);
+ 	Stream_Write_UINT16_BE(s, version);
+@@ -2218,3 +2230,12 @@ BOOL rdpudp_check(rdpUdp* udp)
+ 
+ 	return run_timers(udp);
+ }
++
++void rdpudp_set_correlation_id(rdpUdp* udp, const BYTE* correlationId)
++{
++	WINPR_ASSERT(udp);
++	WINPR_ASSERT(correlationId);
++
++	memcpy(udp->correlationId, correlationId, sizeof(udp->correlationId));
++	udp->sendCorrelationId = TRUE;
++}
+diff --git a/libfreerdp/core/rdpudp.h b/libfreerdp/core/rdpudp.h
+index 053ac68..c1278e5 100644
+--- a/libfreerdp/core/rdpudp.h
++++ b/libfreerdp/core/rdpudp.h
+@@ -61,6 +61,10 @@ WINPR_ATTR_NODISCARD
+ FREERDP_LOCAL rdpUdp* rdpudp_new(wLog* log, const BYTE* cookieHash, rdpUdpReceiveFn receive,
+                                  void* custom);
+ 
++/** Sends a [MS-RDPEUDP] RDPUDP_CORRELATION_ID_PAYLOAD with the SYN, as Windows clients do for
++ *  RDP Shortpath. Call before rdpudp_connect. */
++FREERDP_LOCAL void rdpudp_set_correlation_id(rdpUdp* udp, const BYTE* correlationId);
++
+ /** Opens the socket and sends the SYN. */
+ WINPR_ATTR_NODISCARD
+ FREERDP_LOCAL BOOL rdpudp_connect(rdpUdp* udp, const struct sockaddr* addr, size_t addrlen);
