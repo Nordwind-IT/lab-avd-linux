@@ -456,7 +456,7 @@ class AvdApp(Gtk.Application):
         dialog.set_child(box)
         dialog.present()
 
-    def _add_account(self):
+    def _add_account(self, use_broker=True):
         if self._adding:
             return
         profile = {'id': uuid.uuid4().hex, 'tid': '', 'oid': '', 'upn': ''}
@@ -464,7 +464,7 @@ class AvdApp(Gtk.Application):
                                  profile_dir(self.registry.root, profile['id']))
         session.client.upn = ""
         self._adding = session
-        self._interactive_signin(session)
+        self._interactive_signin(session, use_broker)
 
     def _discard_add(self, session):
         if session is self._adding:
@@ -1083,12 +1083,21 @@ class AvdApp(Gtk.Application):
         sign-in window. Only a new account: an existing one has just been tried
         with the broker by AccountSession.refresh. Returns True when an attempt
         was started; if the broker can't supply the account, the regular
-        sign-in follows."""
+        sign-in follows. A broker account the app already has a profile for is
+        not offered again: the user is adding a different one."""
         if session is None or session is not self._adding or not broker.enabled():
             return False
+        known_profiles = list(self.registry.profiles)   # copied: the worker thread must not touch the registry
 
         def work():
-            GLib.idle_add(done, session.client.oauth.broker_token())
+            try:
+                tok = session.client.oauth.broker_token(known_profiles)
+            except Exception as error:
+                # Anything unexpected must still end in the regular sign-in:
+                # without a call to done() "Add account" would stay blocked.
+                broker.log(f"unexpected {type(error).__name__}, signing in the regular way: {error}")
+                tok = None
+            GLib.idle_add(done, tok)
 
         def done(tok):
             if session is not self._adding or session.removed:
@@ -1112,11 +1121,11 @@ class AvdApp(Gtk.Application):
         if use_broker and self._broker_signin(session):
             return
         if self._use_browser_signin():
-            self._browser_signin(session)
+            self._browser_signin(session, use_broker)
             return
         session = session or self.current
         if session is None:
-            self._add_account()
+            self._add_account(use_broker)
             return
         if session.removed:
             return
@@ -1266,9 +1275,10 @@ class AvdApp(Gtk.Application):
         every re-auth, and the toggle is reversible in Default settings."""
         self._settings["_browser_signin"] = True
         storage.save_settings(self._settings)
-        self._interactive_signin()
+        # The user asked for the browser explicitly, so never route through the broker.
+        self._interactive_signin(use_broker=False)
 
-    def _browser_signin(self, session=None):
+    def _browser_signin(self, session=None, use_broker=True):
         """System-browser auth-code + PKCE sign-in (issue #17). Opens the real
         browser so a smart card / certificate can be used, and captures the code
         on a loopback redirect. If the loopback can't bind or isn't a registered
@@ -1276,7 +1286,7 @@ class AvdApp(Gtk.Application):
         the OOB nativeclient flow, exactly like FreeRDP's 'Browse to:'."""
         session = session or self.current
         if session is None:
-            self._add_account()
+            self._add_account(use_broker)
             return
         if session.removed:
             return
@@ -2170,12 +2180,12 @@ class AvdApp(Gtk.Application):
         env["WEBKIT_DISABLE_DMABUF_RENDERER"] = "1"
         # FreeRDP (built with sso-mib) asks the Microsoft identity broker for its
         # connection tokens first and falls back to the "Browse to:" prompt below
-        # when there is none; FREERDP_SSO_MIB=0 turns that off when the user has.
-        if not broker.enabled():
-            env["FREERDP_SSO_MIB"] = "0"
-        child._broker_note = ("off" if not broker.enabled() else
-                              "present, FreeRDP asks it first" if broker.Broker().is_present()
-                              else "not present")
+        # when there is none; child_env adds FREERDP_SSO_MIB=0 when the user has
+        # turned the broker off. Whether a broker is installed is not checked
+        # here (that would block the launch); FreeRDP finds out on its own.
+        env = broker.child_env(env)
+        child._broker_note = ("off (FREERDP_SSO_MIB=0)" if env.get("FREERDP_SSO_MIB") == "0"
+                              else "on, FreeRDP asks it first if one is present")
         # Reduce tearing in the SDL3 client (vsync + double buffer). SDL hints,
         # ignored where unsupported, so always safe.
         env.setdefault("SDL_RENDER_VSYNC", "1")
