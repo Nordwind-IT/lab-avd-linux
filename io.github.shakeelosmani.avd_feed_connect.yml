@@ -197,10 +197,11 @@ modules:
         tag: 1.17.0
         commit: b974e7cf2ee7392134cc12c08b76a068cf250dd8
 
-  # URI parser for FreeRDP (-DWITH_URIPARSER=ON). Since 3.34.0 FreeRDP validates
+  # URI parser for FreeRDP (-DWITH_URIPARSER=ON). From 3.34.0 on FreeRDP validates
   # the gateway URL before connecting; without uriparser it falls back to a
   # narrow regex that rejects the AVD gateway URL, and the connection fails
-  # with a bare "wst_new failed".
+  # with a bare "wst_new failed". Not needed by 3.33.1 yet, but it keeps the
+  # next FreeRDP update from breaking every connection.
   - name: uriparser
     buildsystem: cmake-ninja
     config-opts:
@@ -258,7 +259,7 @@ modules:
     sources:
       - type: git
         url: https://github.com/FreeRDP/FreeRDP.git
-        # FreeRDP 3.34.0. Besides the pulse hot-unplug + rdpsnd busy-loop
+        # FreeRDP 3.33.1. Besides the pulse hot-unplug + rdpsnd busy-loop
         # fixes (PR #13334), the rdpecam stream-drain LED fix (3.32.0), the
         # rdpecam media-type validation fix (249d74364a) that makes V4L camera
         # redirection work, and the cliprdr fixes (#13496, #13527) that stop
@@ -275,8 +276,12 @@ modules:
         # display (orig_screen) rather than by index (#13868), so windows no
         # longer land on the wrong monitors. Camera redirection is a build
         # option, enabled via config-opts.
-        tag: 3.34.0
-        commit: f79a19def003495423a7b2e6a59a2252b2e37795
+        # Deliberately not 3.34.0: it builds the AAD proof-of-possession key
+        # id with its members in the wrong order, so the session host rejects
+        # every /sec:aad sign-in (0xd000006d). Fixed upstream after the tag in
+        # FreeRDP#14368; move on once a release contains it.
+        tag: 3.33.1
+        commit: 65bcca1913a28cbdd7eb913599f692bd2b707991
       # Multi-monitor: anchor the layout at the top-left monitor so the RDP
       # primary sits at (0,0) with no negative origins — otherwise the AVD
       # session host stalls at logon when the OS primary isn't the top-left
