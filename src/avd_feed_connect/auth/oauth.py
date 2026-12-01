@@ -169,13 +169,13 @@ class OAuthClient:
         if (claims['tid'], claims['oid']) != self.account_identity:
             raise ValueError(tr("Please sign in with the selected work account."))
 
-    def broker_token(self):
+    def broker_token(self, known_profiles=None):
         """The feed token from the Microsoft identity broker, or ``None`` to
         sign in the regular way. The broker account is chosen by ``self.upn``
-        (any single account while that is still unknown). The returned dict has
-        the shape of a token response, minus a refresh token: the broker keeps
-        those itself."""
-        tok = broker.acquire_feed_token(self.upn or None)
+        (any single account while that is still unknown, unless it already has
+        one of ``known_profiles``). The returned dict has the shape of a token
+        response, minus a refresh token: the broker keeps those itself."""
+        tok = broker.acquire_feed_token(self.upn or None, known_profiles=known_profiles)
         if tok is None:
             return None
         # Never trust the user-name match alone: the token must name the same

@@ -78,6 +78,7 @@ def test_display_name_prefers_alias_then_email_domain_not_workspace(tmp_path, mo
 def _fake_broker(monkeypatch, claims):
     import base64
     import json
+    from avd_feed_connect import config
     from avd_feed_connect.auth import broker
     seg = lambda obj: base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b'=').decode()
     monkeypatch.setenv('AVD_BROKER', '1')
@@ -85,7 +86,8 @@ def _fake_broker(monkeypatch, claims):
     monkeypatch.setattr(broker, '_call_broker', lambda method, request: (
         {'accounts': [{'username': 'user@example.com', 'homeAccountId': 'o.t'}]}
         if method == 'getAccounts' else
-        {'brokerTokenResponse': {'accessToken': f'h.{seg(claims)}.s'}}))
+        {'brokerTokenResponse': {'accessToken': f'h.{seg(claims)}.s',
+                                 'idToken': f'h.{seg({"aud": config.CLIENT_ID, **claims})}.s'}}))
 
 
 def test_refresh_uses_the_broker_without_a_stored_refresh_token(tmp_path, monkeypatch):

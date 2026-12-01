@@ -3,7 +3,7 @@
 import base64
 import json
 
-from avd_feed_connect import http
+from avd_feed_connect import config, http
 from avd_feed_connect.auth import broker
 from avd_feed_connect.auth.oauth import OAuthClient, _b64url
 
@@ -91,7 +91,8 @@ def _use_broker(monkeypatch, claims=None, error=None, accounts=None):
             return {"accounts": accounts}
         if error:
             return {"brokerTokenResponse": {"error": error}}
-        return {"brokerTokenResponse": {"accessToken": _id_token(claims)}}
+        id_token = _id_token({"aud": config.CLIENT_ID, **claims})
+        return {"brokerTokenResponse": {"accessToken": id_token, "idToken": id_token}}
 
     monkeypatch.setenv("AVD_BROKER", "1")
     monkeypatch.setattr(broker, "_broker_is_present", lambda: True)

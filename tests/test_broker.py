@@ -28,6 +28,7 @@ class FakeBroker:
         self.error = error
         self.present = present
         self.token = _jwt({"upn": "sam@contoso.com", "exp": int(time.time()) + 3000})
+        self.id_token = _jwt({"aud": config.CLIENT_ID, "upn": "sam@contoso.com"})
 
     def call(self, method, request):
         self.calls.append((method, request))
@@ -35,7 +36,7 @@ class FakeBroker:
             return {"accounts": self.accounts}
         if self.error:
             return {"brokerTokenResponse": {"error": self.error}}
-        return {"brokerTokenResponse": {"accessToken": self.token}}
+        return {"brokerTokenResponse": {"accessToken": self.token, "idToken": self.id_token}}
 
     def broker(self):
         return broker.Broker(call=self.call, is_present=lambda: self.present)
@@ -187,7 +188,7 @@ def test_expiry_comes_from_the_token_then_the_broker_then_a_default():
 def test_identity_comes_from_the_brokers_id_token_when_the_access_token_is_encrypted():
     # Broker 3.0.2 returns an encrypted access token (five parts, unreadable)
     # next to a readable idToken; the app must take the identity from the latter.
-    id_token = _jwt({"upn": "sam@contoso.com", "tid": "tid-1", "oid": "oid-1"})
+    id_token = _jwt({"aud": config.CLIENT_ID, "upn": "sam@contoso.com", "tid": "tid-1", "oid": "oid-1"})
     expires_on_ms = (int(time.time()) + 1800) * 1000
 
     def call(method, request):
@@ -201,3 +202,75 @@ def test_identity_comes_from_the_brokers_id_token_when_the_access_token_is_encry
     assert token["access_token"] == "a.b.c.d.e"
     assert token["id_token"] == id_token
     assert 1790 <= token["expires_in"] <= 1800
+
+
+def _answer_with(id_token):
+    def call(method, request):
+        if method == "getAccounts":
+            return {"accounts": [ACCOUNT]}
+        answer = {"accessToken": "a.b.c.d.e"}
+        if id_token is not None:
+            answer["idToken"] = id_token
+        return {"brokerTokenResponse": answer}
+    return broker.Broker(call=call, is_present=lambda: True)
+
+
+def test_missing_id_token_is_an_error_so_the_regular_sign_in_runs(capsys):
+    with pytest.raises(broker.BrokerError, match="no idToken"):
+        _answer_with(None).acquire_feed_token(ACCOUNT)
+    assert broker.acquire_feed_token("sam@contoso.com", _answer_with(None)) is None
+    assert "no idToken" in capsys.readouterr().err
+
+
+def test_id_token_for_another_application_is_refused(capsys):
+    wrong = _jwt({"aud": "someone-else", "upn": "sam@contoso.com"})
+    with pytest.raises(broker.BrokerError, match="different application"):
+        _answer_with(wrong).acquire_feed_token(ACCOUNT)
+    assert broker.acquire_feed_token("sam@contoso.com", _answer_with(wrong)) is None
+
+
+def test_child_env_adds_the_opt_out_only_when_the_broker_is_off(monkeypatch):
+    original = {"PATH": "/bin"}
+    monkeypatch.setenv("AVD_BROKER", "0")
+    assert broker.child_env(original) == {"PATH": "/bin", "FREERDP_SSO_MIB": "0"}
+    assert original == {"PATH": "/bin"}   # the caller's environment is not modified
+    monkeypatch.setenv("AVD_BROKER", "1")
+    assert broker.child_env(original) == original
+
+
+def test_child_env_leaves_an_inherited_value_alone_when_the_broker_is_on(monkeypatch):
+    monkeypatch.setenv("AVD_BROKER", "1")
+    assert broker.child_env({"FREERDP_SSO_MIB": "0"}) == {"FREERDP_SSO_MIB": "0"}
+    assert broker.child_env({"FREERDP_SSO_MIB": "1"}) == {"FREERDP_SSO_MIB": "1"}
+
+
+def test_account_has_profile_matches_by_tenant_and_object_id_or_by_user_name():
+    by_ids = [{"tid": "tid-1", "oid": "oid-1", "upn": "other@contoso.com"}]
+    assert broker.account_has_profile(ACCOUNT, by_ids)             # homeAccountId oid-1.tid-1
+    by_name = [{"tid": "x", "oid": "y", "upn": "SAM@contoso.com"}]
+    assert broker.account_has_profile(ACCOUNT, by_name)
+    unrelated = [{"tid": "x", "oid": "y", "upn": "pat@contoso.com"}]
+    assert not broker.account_has_profile(ACCOUNT, unrelated)
+    assert not broker.account_has_profile(ACCOUNT, [])
+    unfinished = [{"tid": "", "oid": "", "upn": ""}]               # a profile still being added
+    assert not broker.account_has_profile({"username": ""}, unfinished)
+
+
+def test_adding_an_account_skips_the_broker_when_its_account_is_already_added(capsys):
+    fake = FakeBroker()
+    saved = [{"tid": "tid-1", "oid": "oid-1", "upn": "sam@contoso.com"}]
+    assert broker.acquire_feed_token(None, fake.broker(), known_profiles=saved) is None
+    assert [method for method, _ in fake.calls] == ["getAccounts"]   # no token requested
+    assert "already added" in capsys.readouterr().err
+
+
+def test_adding_an_account_uses_the_broker_when_its_account_is_new():
+    fake = FakeBroker()
+    saved = [{"tid": "tid-9", "oid": "oid-9", "upn": "pat@fabrikam.com"}]
+    assert broker.acquire_feed_token(None, fake.broker(), known_profiles=saved)["access_token"] == fake.token
+
+
+def test_known_profiles_do_not_matter_for_an_existing_account():
+    fake = FakeBroker()
+    saved = [{"tid": "tid-1", "oid": "oid-1", "upn": "sam@contoso.com"}]
+    assert broker.acquire_feed_token("sam@contoso.com", fake.broker(), known_profiles=saved)
