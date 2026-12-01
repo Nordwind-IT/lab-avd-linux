@@ -41,17 +41,24 @@ finish-args:
   # Flathub release (fallback-x11 can't be used here — the child needs the X11
   # socket even on a Wayland host).
   - --socket=wayland
-  - --socket=session-bus            # xdg portal Settings → dark/light theme follow
   - --socket=pulseaudio             # RDP audio playback + microphone redirect
   - --socket=pcsc                   # host pcscd → smartcard (PIV/CAC) redirection
   - --device=dri                    # GPU for the RDP graphics pipeline
-  - --device=all                    # webcam (camera redirection) + input
+  # Deliberately broad: webcam redirection needs /dev/video*, in-session FIDO2
+  # (libfido2) needs /dev/hidraw*. Flatpak has no narrower device class that
+  # covers either (input = /dev/input only, usb = /dev/bus/usb only).
+  - --device=all
   # Home directory for optional Shared folder redirection (+home-drive / /drive:).
   # Without this the Flatpak sandbox cannot expose local files to the remote PC.
+  # Needed for the "Home" choice and for a folder path typed in by hand; a folder
+  # picked with "Choose…" would also work through the file chooser portal.
   - --filesystem=home
+  # D-Bus: the session bus is filtered, not fully open. The app owns its own
+  # app id (single instance, ms-appx-web sign-in hand-off) and reaches the xdg
+  # portals (file chooser, open URI, theme/colour-scheme Settings) by default;
+  # only these further names are needed.
   - --talk-name=io.github.shakeelosmani.AvdWorkspaces  # optional GNOME workspace extension
-  - --talk-name=org.kde.StatusNotifierWatcher   # tray icon
-  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.kde.StatusNotifierWatcher   # tray icon (item uses the app's unique name)
   - --talk-name=org.freedesktop.secrets         # login keyring (libsecret) for the refresh token
   - --env=LD_LIBRARY_PATH=/app/lib
 
