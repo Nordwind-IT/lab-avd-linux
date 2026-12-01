@@ -113,6 +113,31 @@ with its window. **Focus window** is a request to the window
 manager; on Hyprland it needs `misc:focus_on_activate = true`. Set
 `AVD_TRAY=0` to turn the tray off.
 
+## Microsoft identity broker (managed devices)
+
+On a Linux device managed with Intune, the **Microsoft identity broker**
+(`microsoft-identity-broker`, a session D-Bus service) holds your work account
+and the device's compliance. If it has your account, the app asks it for the
+feed token instead of opening a sign-in page, so a Conditional Access policy that
+requires a compliant device is met without a browser. Adding an account works the
+same way when the broker has exactly one account. The bundled FreeRDP is built
+with [sso-mib](https://github.com/siemens/sso-mib), so the connection tokens (the
+gateway and the proof-of-possession token for the session host) also come from
+the broker and `Browse to:` never appears.
+
+It is used automatically and only when present: no broker, no matching account
+or any broker error simply falls back to the browser sign-in described above.
+The broker's account is matched by user name, and FreeRDP is told which account
+to use with `/u:`, so a second account on the device is not picked by mistake.
+The Flatpak is allowed to talk to `com.microsoft.identity.broker1` on the
+session bus (nothing else changes in the sandbox). Look for `broker:` lines in
+the terminal output and a `[AVD auth] identity broker:` line at the top of each
+session log; neither ever contains a token.
+
+To turn it off, set **Default settings… → System identity broker** to **Off**,
+or run with `AVD_BROKER=0` (`AVD_BROKER=1` forces it on, overriding the setting).
+That also stops FreeRDP from asking the broker (`FREERDP_SSO_MIB=0`).
+
 ## The bundled FreeRDP
 
 The Flatpak builds FreeRDP from upstream `master` with **camera redirection**
@@ -495,6 +520,7 @@ Both methods write the same setting.
 | `AVD_TRAY` | `0`/`off` disables the tray icon (closing the window then always quits). |
 | `AVD_CLOUD` | Target a Microsoft sovereign cloud: `usgov` (Azure Government), `china` (21Vianet), or `commercial` (default). Switches the feed, sign-in, and token endpoints for the whole app as one set. |
 | `AVD_BROWSER_SIGNIN` | Force system-browser sign-in on (`1`/`on`) or off (`0`/`off`), overriding the **Use the system browser to sign in** toggle. Needed for smart card / certificate (CBA) tenants. |
+| `AVD_BROKER` | `0`/`off` never uses the Microsoft identity broker (feed sign-in and FreeRDP connection tokens); `1`/`on` forces it on, overriding the **System identity broker** setting. See [Microsoft identity broker](#microsoft-identity-broker-managed-devices). |
 | `AVD_SCHEME_SIGNIN` | On **sovereign clouds** both the *feed* and the *connection-time* sign-in already capture via the broker-redirect OS handler with no copy/paste; this flag is not needed there. `1`/`on` forces that same no-paste capture on **commercial** (both legs) — useful if a firewall blocks the loopback port, or to test the chain. For the connection leg the app hands FreeRDP the token it already holds (skipping the gateway prompt) and auto-catches the session-host redirect. |
 
 Connections are launched over X11/XWayland (`GDK_BACKEND=x11`) because FreeRDP's
