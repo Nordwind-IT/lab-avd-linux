@@ -190,6 +190,24 @@ modules:
         tag: 1.17.0
         commit: b974e7cf2ee7392134cc12c08b76a068cf250dd8
 
+  # URI parser for FreeRDP (-DWITH_URIPARSER=ON). Since 3.34.0 FreeRDP validates
+  # the gateway URL before connecting; without uriparser it falls back to a
+  # narrow regex that rejects the AVD gateway URL, and the connection fails
+  # with a bare "wst_new failed".
+  - name: uriparser
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DBUILD_SHARED_LIBS=ON
+      - -DURIPARSER_BUILD_DOCS=OFF
+      - -DURIPARSER_BUILD_TESTS=OFF
+      - -DURIPARSER_BUILD_TOOLS=OFF
+    sources:
+      - type: git
+        url: https://github.com/uriparser/uriparser.git
+        tag: uriparser-1.0.2
+        commit: 9b2bed92f5deecf740819f9bf27724bee2fe9c12
+
   # ---- the FreeRDP SDL3 client, our -cam tree with the pulse fixes -------
   - name: freerdp
     buildsystem: cmake-ninja
@@ -202,6 +220,7 @@ modules:
       - -DWITH_SERVER=OFF
       - -DWITH_SAMPLE=OFF
       - -DWITH_AAD=ON            # connection-time AAD token acquisition
+      - -DWITH_URIPARSER=ON      # gateway URL validation (see the uriparser module)
       # No FreeRDP-side WebView: WITH_WEBVIEW=OFF makes /sec:aad print
       # "Browse to: <url>" and read the redirect URL from stdin. The app drives
       # that over a PTY and resolves the URL in its own hidden webview (sharing
