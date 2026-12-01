@@ -1,5 +1,5 @@
 diff --git a/client/common/sso_mib_tokens.c b/client/common/sso_mib_tokens.c
-index cdee878..ee4b772 100644
+index cdee878..2aeabad 100644
 --- a/client/common/sso_mib_tokens.c
 +++ b/client/common/sso_mib_tokens.c
 @@ -5,6 +5,7 @@
@@ -10,7 +10,7 @@ index cdee878..ee4b772 100644
  #include <winpr/json.h>
  #include <winpr/string.h>
  
-@@ -27,6 +28,44 @@ struct MIBClientWrapper
+@@ -27,6 +28,52 @@ struct MIBClientWrapper
  	pGetCommonAccessToken GetCommonAccessToken;
  };
  
@@ -26,9 +26,10 @@ index cdee878..ee4b772 100644
 +
 +/* The account to ask the broker for: the user name given with /u: when it is a
 + * UPN, matched case-insensitively against the broker's accounts. Without such a
-+ * name the broker's first account is used, as before. A name the broker does not
-+ * know yields no account rather than somebody else's, so the caller falls back to
-+ * the browser instead of signing in as the wrong user. */
++ * name the broker is used only when it holds exactly one account; with several we
++ * cannot tell which one is meant. A name the broker does not know yields no
++ * account rather than somebody else's. Either way the caller falls back to the
++ * browser instead of signing in as the wrong user. */
 +WINPR_ATTR_NODISCARD
 +static MIBAccount* sso_mib_get_account(rdpClientContext* client_context)
 +{
@@ -41,6 +42,13 @@ index cdee878..ee4b772 100644
 +
 +	MIBAccount* found = nullptr;
 +	GSList* accounts = mib_client_app_get_accounts(client_context->mibClientWrapper->app);
++	if (!hint && (g_slist_length(accounts) > 1))
++	{
++		WLog_WARN(TAG, "No usable /u: user name and the identity broker holds several "
++		               "accounts, not using the broker");
++		g_slist_free_full(accounts, g_object_unref);
++		return nullptr;
++	}
 +	for (GSList* cur = accounts; cur && !found; cur = g_slist_next(cur))
 +	{
 +		MIBAccount* account = (MIBAccount*)cur->data;
@@ -55,7 +63,7 @@ index cdee878..ee4b772 100644
  WINPR_ATTR_NODISCARD
  static BOOL sso_mib_get_avd_access_token(rdpClientContext* client_context, char** token)
  {
-@@ -41,7 +80,7 @@ static BOOL sso_mib_get_avd_access_token(rdpClientContext* client_context, char*
+@@ -41,7 +88,7 @@ static BOOL sso_mib_get_avd_access_token(rdpClientContext* client_context, char*
  	BOOL rc = FALSE;
  	*token = nullptr;
  
@@ -64,7 +72,7 @@ index cdee878..ee4b772 100644
  	if (!account)
  	{
  		goto cleanup;
-@@ -91,6 +130,12 @@ static BOOL sso_mib_get_rdsaad_access_token(rdpClientContext* client_context, co
+@@ -91,6 +138,12 @@ static BOOL sso_mib_get_rdsaad_access_token(rdpClientContext* client_context, co
  
  	scopes = g_slist_append(scopes, g_strdup(scope));
  
@@ -77,7 +85,7 @@ index cdee878..ee4b772 100644
  	// Parse the "kid" element from req_cnf
  	crypto_base64url_decode(req_cnf, strlen(req_cnf), &req_cnf_dec, &req_cnf_dec_len);
  	if (!req_cnf_dec)
-@@ -116,9 +161,9 @@ static BOOL sso_mib_get_rdsaad_access_token(rdpClientContext* client_context, co
+@@ -116,9 +169,9 @@ static BOOL sso_mib_get_rdsaad_access_token(rdpClientContext* client_context, co
  
  	params = mib_pop_params_new(MIB_AUTH_SCHEME_POP, MIB_REQUEST_METHOD_GET, "");
  	mib_pop_params_set_kid(params, kid);
@@ -90,7 +98,7 @@ index cdee878..ee4b772 100644
  	if (prt)
  	{
  		const gchar* str = mib_prt_get_access_token(prt);
-@@ -129,6 +174,8 @@ static BOOL sso_mib_get_rdsaad_access_token(rdpClientContext* client_context, co
+@@ -129,6 +182,8 @@ static BOOL sso_mib_get_rdsaad_access_token(rdpClientContext* client_context, co
  	}
  
  cleanup:
@@ -99,7 +107,7 @@ index cdee878..ee4b772 100644
  	if (params)
  		g_object_unref(params);
  	WINPR_JSON_Delete(json);
-@@ -146,7 +193,7 @@ static BOOL sso_mib_get_access_token(rdpContext* context, AccessTokenType tokenT
+@@ -146,7 +201,7 @@ static BOOL sso_mib_get_access_token(rdpContext* context, AccessTokenType tokenT
  	WINPR_ASSERT(client_context);
  	WINPR_ASSERT(client_context->mibClientWrapper);
  
@@ -108,7 +116,7 @@ index cdee878..ee4b772 100644
  	{
  		const char* client_id =
  		    freerdp_settings_get_string(context->settings, FreeRDP_GatewayAvdClientID);
-@@ -177,9 +224,6 @@ static BOOL sso_mib_get_access_token(rdpContext* context, AccessTokenType tokenT
+@@ -177,9 +232,6 @@ static BOOL sso_mib_get_access_token(rdpContext* context, AccessTokenType tokenT
  		free(authority);
  	}
  
@@ -118,7 +126,7 @@ index cdee878..ee4b772 100644
  	const char* scope = nullptr;
  	const char* req_cnf = nullptr;
  
-@@ -192,6 +236,10 @@ static BOOL sso_mib_get_access_token(rdpContext* context, AccessTokenType tokenT
+@@ -192,6 +244,10 @@ static BOOL sso_mib_get_access_token(rdpContext* context, AccessTokenType tokenT
  		req_cnf = va_arg(ap, const char*);
  	}
  
