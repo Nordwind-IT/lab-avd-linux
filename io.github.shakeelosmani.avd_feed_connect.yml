@@ -315,6 +315,13 @@ modules:
       - type: patch
         paths:
           - patches/freerdp-0002-multimon-anchor-topleft-primary.patch
+      # sso-mib: ask the broker for the account given with /u: (FreeRDP takes
+      # the broker's first account otherwise), fall back to the browser prompt
+      # instead of failing when the broker client cannot be created, and let
+      # FREERDP_SSO_MIB=0 switch the broker off (the app's opt-out).
+      - type: patch
+        paths:
+          - patches/freerdp-0003-sso-mib-account-hint-and-opt-out.patch
 
   # ---- Teams call-optimization add-in (freerdp-teams-redir) --------------
   # Unofficial FreeRDP 3 DVC plugin: runs Teams call media on the LOCAL
