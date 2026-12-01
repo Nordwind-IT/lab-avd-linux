@@ -1,0 +1,1439 @@
+From c60959107d4690a89ea7f8438e70db33d6e3dbef Mon Sep 17 00:00:00 2001
+From: Nordwind Lab <lab@invalid>
+Date: Tue, 1 Dec 2026 16:31:19 +0100
+Subject: [PATCH] sdl: readable PIN dialog and non-blocking touch notice for
+ WebAuthn
+
+The rdpewa channel asks the client for the PIN through AuthenticateEx
+(AUTH_FIDO_PIN) and then announces the wait for the touch with a
+UserNotification event. The SDL client showed the PIN in the generic
+credentials dialog and the notification in a blocking
+SDL_ShowSimpleMessageBox, which is tiny on HiDPI, needs an OK click and
+stalls the SDL main loop while the key waits.
+
+* The PIN dialog is titled "Security key PIN for <target>". Its window is created hidden,
+  gets its parent before it is mapped, is shown and raised, and the raise is
+  repeated for a few seconds until the window has the keyboard focus. The
+  active input is highlighted when the dialog opens (it was only marked after
+  the first event) and shows a blinking caret.
+* The touch notification is a non-focusable notice window drawn with the
+  dialog widgets. It is created on the SDL main thread when the wait starts
+  and closed when the cancelPreviousNotification event arrives (success,
+  error, abort) or at client teardown. It has no timeout.
+* The dialog windows are sized for the display: window size, widget geometry
+  and font follow SDL_GetWindowDisplayScale and the pixel density. Text is
+  drawn 1:1 with a font of the right size instead of a 64 pt texture scaled
+  to the widget height. FREERDP_SDL_DIALOG_SCALE overrides the scale. Colors
+  have more contrast, the selected button is no longer yellow.
+* webauthn-ui: INFO log lines for the PIN dialog and the touch wait, sdl-dialog:
+  DEBUG lines for the generic dialog diagnostics.
+---
+ channels/rdpewa/client/rdpewa_fido.c          |   5 +
+ client/SDL/SDL3/dialogs/CMakeLists.txt        |   2 +
+ client/SDL/SDL3/dialogs/sdl_button.cpp        |   6 +-
+ client/SDL/SDL3/dialogs/sdl_buttons.cpp       |   5 +-
+ client/SDL/SDL3/dialogs/sdl_buttons.hpp       |   3 +-
+ .../SDL3/dialogs/sdl_connection_dialog.cpp    |  34 +--
+ client/SDL/SDL3/dialogs/sdl_dialogs.cpp       |  19 +-
+ client/SDL/SDL3/dialogs/sdl_input_widget.cpp  |  27 ++-
+ client/SDL/SDL3/dialogs/sdl_input_widget.hpp  |   3 +
+ .../SDL3/dialogs/sdl_input_widget_pair.cpp    |  10 +-
+ .../SDL3/dialogs/sdl_input_widget_pair.hpp    |   6 +-
+ .../dialogs/sdl_input_widget_pair_list.cpp    |  84 +++++--
+ client/SDL/SDL3/dialogs/sdl_notice_dialog.cpp | 210 ++++++++++++++++++
+ client/SDL/SDL3/dialogs/sdl_notice_dialog.hpp |  42 ++++
+ client/SDL/SDL3/dialogs/sdl_select.cpp        |   4 +-
+ client/SDL/SDL3/dialogs/sdl_select_list.cpp   |  16 +-
+ .../SDL3/dialogs/sdl_selectable_widget.cpp    |   5 +
+ .../SDL3/dialogs/sdl_selectable_widget.hpp    |   5 +-
+ client/SDL/SDL3/dialogs/sdl_widget.cpp        | 142 ++++++------
+ client/SDL/SDL3/dialogs/sdl_widget.hpp        |  24 +-
+ client/SDL/SDL3/dialogs/sdl_widget_list.cpp   |  90 +++++++-
+ client/SDL/SDL3/dialogs/sdl_widget_list.hpp   |  15 ++
+ client/SDL/SDL3/sdl_channels.cpp              |  36 +--
+ client/SDL/SDL3/sdl_freerdp.cpp               |   7 +
+ 24 files changed, 633 insertions(+), 167 deletions(-)
+ create mode 100644 client/SDL/SDL3/dialogs/sdl_notice_dialog.cpp
+ create mode 100644 client/SDL/SDL3/dialogs/sdl_notice_dialog.hpp
+
+diff --git a/channels/rdpewa/client/rdpewa_fido.c b/channels/rdpewa/client/rdpewa_fido.c
+index 37a5666..719ede5 100644
+--- a/channels/rdpewa/client/rdpewa_fido.c
++++ b/channels/rdpewa/client/rdpewa_fido.c
+@@ -123,9 +123,12 @@ static bool notifyWait(rdpContext* context, HANDLE ft, fido_dev_t* dev)
+ 
+ 	HANDLE hdl[] = { ft, freerdp_abort_event(context) };
+ 	const UINT64 id = winpr_GetTickCount64NS();
++	WLog_INFO(TAG, "webauthn-ui: touch wait started");
+ 	(void)notify(context, id, false);
+ 	const DWORD status = WaitForMultipleObjects(ARRAYSIZE(hdl), hdl, FALSE, INFINITE);
+ 	(void)notify(context, id, true);
++	WLog_INFO(TAG, "webauthn-ui: touch wait ended (%s)",
++	          (status == WAIT_OBJECT_0) ? "operation finished" : "aborted");
+ 
+ 	const bool rc = (status == WAIT_OBJECT_0);
+ 	if (!rc)
+@@ -158,6 +161,7 @@ static int rdpewa_fido_select_device(rdpContext* context, fido_dev_t** devs, siz
+ 	}
+ 
+ 	const UINT64 id = winpr_GetTickCount64NS();
++	WLog_INFO(TAG, "webauthn-ui: touch wait started");
+ 	(void)notify(context, id, false);
+ 
+ 	/* Poll for touch with 200ms intervals */
+@@ -182,6 +186,7 @@ static int rdpewa_fido_select_device(rdpContext* context, fido_dev_t** devs, siz
+ 	}
+ 
+ 	(void)notify(context, id, true);
++	WLog_INFO(TAG, "webauthn-ui: touch wait ended (%s)", (selected >= 0) ? "key touched" : "no touch");
+ 	return selected;
+ }
+ 
+diff --git a/client/SDL/SDL3/dialogs/CMakeLists.txt b/client/SDL/SDL3/dialogs/CMakeLists.txt
+index 5d15882..61e2f06 100644
+--- a/client/SDL/SDL3/dialogs/CMakeLists.txt
++++ b/client/SDL/SDL3/dialogs/CMakeLists.txt
+@@ -44,6 +44,8 @@ set(SRCS
+     sdl_connection_dialog_wrapper.hpp
+     sdl_blend_mode_guard.cpp
+     sdl_blend_mode_guard.hpp
++    sdl_notice_dialog.cpp
++    sdl_notice_dialog.hpp
+ )
+ 
+ list(APPEND LIBS sdl3_client_res winpr)
+diff --git a/client/SDL/SDL3/dialogs/sdl_button.cpp b/client/SDL/SDL3/dialogs/sdl_button.cpp
+index da33c94..3574331 100644
+--- a/client/SDL/SDL3/dialogs/sdl_button.cpp
++++ b/client/SDL/SDL3/dialogs/sdl_button.cpp
+@@ -27,10 +27,8 @@ SdlButton::SdlButton(std::shared_ptr<SDL_Renderer>& renderer, const std::string&
+                      const SDL_FRect& rect)
+     : SdlSelectableWidget(renderer, rect), _id(id)
+ {
+-	_backgroundcolor = { 0x69, 0x66, 0x63, 0xff };
+-	_highlightcolor = { 0xcd, 0xca, 0x35, 0x60 };
+-	_mouseovercolor = { 0x66, 0xff, 0x66, 0x60 };
+-	_fontcolor = { 0xd1, 0xcf, 0xcd, 0xff };
++	_backgroundcolor = { 0x4a, 0x48, 0x46, 0xff };
++	_fontcolor = { 0xf2, 0xf0, 0xee, 0xff };
+ 	std::ignore = update_text(label);
+ 	std::ignore = update();
+ }
+diff --git a/client/SDL/SDL3/dialogs/sdl_buttons.cpp b/client/SDL/SDL3/dialogs/sdl_buttons.cpp
+index e586c5f..f4e3b14 100644
+--- a/client/SDL/SDL3/dialogs/sdl_buttons.cpp
++++ b/client/SDL/SDL3/dialogs/sdl_buttons.cpp
+@@ -3,13 +3,12 @@
+ 
+ #include "sdl_buttons.hpp"
+ 
+-static const Uint32 hpadding = 10;
+-
+ SdlButtonList::~SdlButtonList() = default;
+ 
+ bool SdlButtonList::populate(std::shared_ptr<SDL_Renderer>& renderer,
+                              const std::vector<std::string>& labels, const std::vector<int>& ids,
+-                             Sint32 total_width, Sint32 offsetY, Sint32 width, Sint32 height)
++                             Sint32 total_width, Sint32 offsetY, Sint32 width, Sint32 height,
++                             Uint32 hpadding)
+ {
+ 	assert(renderer);
+ 	assert(width >= 0);
+diff --git a/client/SDL/SDL3/dialogs/sdl_buttons.hpp b/client/SDL/SDL3/dialogs/sdl_buttons.hpp
+index 3d43c54..7b57dc4 100644
+--- a/client/SDL/SDL3/dialogs/sdl_buttons.hpp
++++ b/client/SDL/SDL3/dialogs/sdl_buttons.hpp
+@@ -19,7 +19,8 @@ class SdlButtonList
+ 
+ 	[[nodiscard]] bool populate(std::shared_ptr<SDL_Renderer>& renderer,
+ 	                            const std::vector<std::string>& labels, const std::vector<int>& ids,
+-	                            Sint32 total_width, Sint32 offsetY, Sint32 width, Sint32 height);
++	                            Sint32 total_width, Sint32 offsetY, Sint32 width, Sint32 height,
++	                            Uint32 padding = 10);
+ 
+ 	[[nodiscard]] bool update();
+ 	[[nodiscard]] std::shared_ptr<SdlButton> get_selected(const SDL_MouseButtonEvent& button);
+diff --git a/client/SDL/SDL3/dialogs/sdl_connection_dialog.cpp b/client/SDL/SDL3/dialogs/sdl_connection_dialog.cpp
+index 6b0cd93..886ebf9 100644
+--- a/client/SDL/SDL3/dialogs/sdl_connection_dialog.cpp
++++ b/client/SDL/SDL3/dialogs/sdl_connection_dialog.cpp
+@@ -318,6 +318,13 @@ bool SDLConnectionDialog::createWindow()
+ 	if (!reset(_title, widget_width, total_height))
+ 		return false;
+ 
++	/* Everything below is in window units, reset() scaled the window for the display */
++	const float sw = scaled(widget_width);
++	const float sh = scaled(widget_height);
++	const float stotal = scaled(total_height);
++	const float svpad = static_cast<float>(vpadding) * _scale.layout;
++	const float shpad = static_cast<float>(hpadding) * _scale.layout;
++
+ 	if (!setModal())
+ 		return false;
+ 
+@@ -358,8 +365,8 @@ bool SDLConnectionDialog::createWindow()
+ 			break;
+ 	}
+ 
+-	const auto height = (total_height - 3.0f * vpadding) / 2.0f;
+-	SDL_FRect iconRect{ hpadding, vpadding, widget_width / 4.0f - 2.0f * hpadding, height };
++	const auto height = (stotal - 3.0f * svpad) / 2.0f;
++	SDL_FRect iconRect{ shpad, svpad, sw / 4.0f - 2.0f * shpad, height };
+ 	widget_cfg_t icon{ textcolor,
+ 		               res_bgcolor,
+ 		               { _renderer, iconRect,
+@@ -375,35 +382,28 @@ bool SDLConnectionDialog::createWindow()
+ 		                                          "FreeRDP_Icon.svg") } };
+ 	_list.emplace_back(std::move(logo));
+ 
+-	SDL_FRect rect = { widget_width / 4.0f, vpadding, widget_width * 3.0f / 4.0f,
+-		               total_height - 3ul * vpadding - widget_height };
++	SDL_FRect rect = { sw / 4.0f, svpad, sw * 3.0f / 4.0f,
++		               stotal - 3.0f * svpad - sh };
+ #else
+-	SDL_FRect rect = { hpadding, vpadding, widget_width - 2ul * hpadding,
+-		               total_height - 2ul * vpadding };
++	SDL_FRect rect = { shpad, svpad, sw - 2.0f * shpad,
++		               stotal - 2.0f * svpad };
+ #endif
+ 
+ 	widget_cfg_t w{ textcolor, _backgroundcolor, { _renderer, rect } };
+ 	if (!w.widget.set_wrap(true, widget_width))
+ 		return false;
+ 	_list.emplace_back(std::move(w));
+-	rect.y += widget_height + vpadding;
+ 
+ 	const std::vector<int> buttonids = { 1 };
+ 	const std::vector<std::string> buttonlabels = { "cancel" };
+-	if (!_buttons.populate(_renderer, buttonlabels, buttonids, widget_width,
+-	                       total_height - widget_height - vpadding,
+-	                       static_cast<Sint32>(widget_width / 2),
+-	                       static_cast<Sint32>(widget_height)))
++	if (!_buttons.populate(_renderer, buttonlabels, buttonids, static_cast<Sint32>(sw),
++	                       static_cast<Sint32>(stotal - sh - svpad), static_cast<Sint32>(sw / 2),
++	                       static_cast<Sint32>(sh), static_cast<Uint32>(scaled(10))))
+ 		return false;
+ 	if (!_buttons.set_highlight(0))
+ 		return false;
+ 
+-	if (!SDL_ShowWindow(_window.get()))
+-		return false;
+-	if (!SDL_RaiseWindow(_window.get()))
+-		return false;
+-
+-	return true;
++	return present();
+ }
+ 
+ void SDLConnectionDialog::destroyWindow()
+diff --git a/client/SDL/SDL3/dialogs/sdl_dialogs.cpp b/client/SDL/SDL3/dialogs/sdl_dialogs.cpp
+index f9c1aa8..8e1417e 100644
+--- a/client/SDL/SDL3/dialogs/sdl_dialogs.cpp
++++ b/client/SDL/SDL3/dialogs/sdl_dialogs.cpp
+@@ -35,6 +35,8 @@
+ #include "sdl_select_list.hpp"
+ #include "sdl_connection_dialog.hpp"
+ 
++#define TAG CLIENT_TAG("SDL.dialogs")
++
+ enum
+ {
+ 	SHOW_DIALOG_ACCEPT_REJECT = 1,
+@@ -117,7 +119,10 @@ BOOL sdl_authenticate_ex(freerdp* instance, char** username, char** password, ch
+ 
+ 	char* title = nullptr;
+ 	size_t titlesize = 0;
+-	winpr_asprintf(&title, &titlesize, "Credentials required for %s", target);
++	if (reason == AUTH_FIDO_PIN)
++		winpr_asprintf(&title, &titlesize, "Security key PIN for %s", target);
++	else
++		winpr_asprintf(&title, &titlesize, "Credentials required for %s", target);
+ 
+ 	CStringPtr guard(title, free);
+ 	char* u = nullptr;
+@@ -561,7 +566,7 @@ BOOL sdl_auth_dialog_show(const SDL_UserAuthArg* args)
+ 	const std::vector<std::string> auth = { "Username:        ", "Domain:          ",
+ 		                                    "Password:        " };
+ 	const std::vector<std::string> authPin = { "Device:       ", "PIN:        " };
+-	const std::vector<std::string> fidoPin = { "FIDO2 PIN:    " };
++	const std::vector<std::string> fidoPin = { "Security key PIN:" };
+ 	const std::vector<std::string> gw = { "GatewayUsername: ", "GatewayDomain:   ",
+ 		                                  "GatewayPassword: " };
+ 	std::vector<std::string> prompt;
+@@ -592,9 +597,7 @@ BOOL sdl_auth_dialog_show(const SDL_UserAuthArg* args)
+ 
+ 	std::vector<std::string> result;
+ 
+-	auto parent = SDL_GetMouseFocus();
+-	if (!parent)
+-		parent = SDL_GetKeyboardFocus();
++	auto parent = SdlWidgetList::default_parent();
+ 
+ 	if (!prompt.empty())
+ 	{
+@@ -631,7 +634,13 @@ BOOL sdl_auth_dialog_show(const SDL_UserAuthArg* args)
+ 		}
+ 		SdlInputWidgetPairList ilist(args->title, prompt, initial, flags, selected);
+ 		ilist.parent(parent);
++		if (args->result == AUTH_FIDO_PIN)
++			WLog_INFO(TAG, "webauthn-ui: PIN dialog open");
++
+ 		rc = ilist.run(result);
++		if (args->result == AUTH_FIDO_PIN)
++			WLog_INFO(TAG, "webauthn-ui: PIN dialog closed (%s)",
++			          (rc > 0) ? "PIN entered" : "cancelled");
+ 	}
+ 
+ 	if ((result.size() < prompt.size()))
+diff --git a/client/SDL/SDL3/dialogs/sdl_input_widget.cpp b/client/SDL/SDL3/dialogs/sdl_input_widget.cpp
+index 33b995e..0dd375b 100644
+--- a/client/SDL/SDL3/dialogs/sdl_input_widget.cpp
++++ b/client/SDL/SDL3/dialogs/sdl_input_widget.cpp
+@@ -17,6 +17,8 @@
+  * See the License for the specific language governing permissions and
+  * limitations under the License.
+  */
++#include <algorithm>
++
+ #include "sdl_input_widget.hpp"
+ 
+ SdlInputWidget::SdlInputWidget(std::shared_ptr<SDL_Renderer>& renderer, const SDL_FRect& rect)
+@@ -34,10 +36,10 @@ std::string SdlInputWidget::text() const
+ 
+ void SdlInputWidget::init()
+ {
+-	_backgroundcolor = { 0x56, 0x56, 0x56, 0xff };
+-	_fontcolor = { 0xd1, 0xcf, 0xcd, 0xff };
+-	_highlightcolor = { 0x80, 0, 0, 0x60 };
+-	_mouseovercolor = { 0, 0x80, 0, 0x60 };
++	_backgroundcolor = { 0x24, 0x23, 0x22, 0xff };
++	_fontcolor = { 0xf2, 0xf0, 0xee, 0xff };
++	_highlightcolor = { 0x00, 0x30, 0x70, 0x80 };
++	_mouseovercolor = { 0x30, 0x60, 0x30, 0x80 };
+ }
+ 
+ #if defined(WITH_SDL_IMAGE_DIALOGS)
+@@ -50,3 +52,20 @@ SdlInputWidget::SdlInputWidget(std::shared_ptr<SDL_Renderer>& renderer, const SD
+ #endif
+ 
+ SdlInputWidget::SdlInputWidget(SdlInputWidget&& other) noexcept = default;
++
++bool SdlInputWidget::updateInternal()
++{
++	if (!SdlSelectableWidget::updateInternal())
++		return false;
++
++	/* Show a blinking caret behind the text in the active input, so it is obvious where
++	 * the keyboard input goes. */
++	if (!highlighted() || ((SDL_GetTicks() / 500) % 2 != 0))
++		return true;
++
++	const auto& r = rect();
++	const auto layout = dialogScale().layout;
++	const SDL_FRect caret = { _text_dst.x + _text_dst.w + layout, r.y + r.h * 0.2f,
++		                      std::max(2.0f * layout, 1.0f), r.h * 0.6f };
++	return draw_rect(caret, _fontcolor);
++}
+diff --git a/client/SDL/SDL3/dialogs/sdl_input_widget.hpp b/client/SDL/SDL3/dialogs/sdl_input_widget.hpp
+index 26235e7..fb71a36 100644
+--- a/client/SDL/SDL3/dialogs/sdl_input_widget.hpp
++++ b/client/SDL/SDL3/dialogs/sdl_input_widget.hpp
+@@ -38,6 +38,9 @@ class SdlInputWidget : public SdlSelectableWidget
+ 
+ 	[[nodiscard]] std::string text() const;
+ 
++  protected:
++	[[nodiscard]] bool updateInternal() override;
++
+   private:
+ 	void init();
+ };
+diff --git a/client/SDL/SDL3/dialogs/sdl_input_widget_pair.cpp b/client/SDL/SDL3/dialogs/sdl_input_widget_pair.cpp
+index 1342943..c9d3788 100644
+--- a/client/SDL/SDL3/dialogs/sdl_input_widget_pair.cpp
++++ b/client/SDL/SDL3/dialogs/sdl_input_widget_pair.cpp
+@@ -33,11 +33,13 @@
+ 
+ SdlInputWidgetPair::SdlInputWidgetPair(std::shared_ptr<SDL_Renderer>& renderer,
+                                        const std::string& label, const std::string& initial,
+-                                       Uint32 flags, size_t offset, size_t width, size_t height)
+-    : _flags(flags), _label(renderer, { 0, static_cast<float>(offset * (height + _vpadding)),
++                                       Uint32 flags, size_t offset, size_t width, size_t height,
++                                       float scale)
++    : _vpadding(5.0f * scale), _hpadding(10.0f * scale), _flags(flags),
++      _label(renderer, { 0, static_cast<float>(offset) * (static_cast<float>(height) + _vpadding),
+                                         static_cast<float>(width), static_cast<float>(height) }),
+-      _input(renderer, { static_cast<float>(width + _hpadding),
+-                         static_cast<float>(offset * (height + _vpadding)),
++      _input(renderer, { static_cast<float>(width) + _hpadding,
++                         static_cast<float>(offset) * (static_cast<float>(height) + _vpadding),
+                          static_cast<float>(width), static_cast<float>(height) })
+ {
+ 	std::ignore = _label.update_text(label);
+diff --git a/client/SDL/SDL3/dialogs/sdl_input_widget_pair.hpp b/client/SDL/SDL3/dialogs/sdl_input_widget_pair.hpp
+index 892fdb9..f0b2e3a 100644
+--- a/client/SDL/SDL3/dialogs/sdl_input_widget_pair.hpp
++++ b/client/SDL/SDL3/dialogs/sdl_input_widget_pair.hpp
+@@ -37,7 +37,7 @@ class SdlInputWidgetPair
+ 
+ 	SdlInputWidgetPair(std::shared_ptr<SDL_Renderer>& renderer, const std::string& label,
+ 	                   const std::string& initial, Uint32 flags, size_t offset, size_t width,
+-	                   size_t height);
++	                   size_t height, float scale = 1.0f);
+ 	SdlInputWidgetPair(SdlInputWidgetPair&& other) noexcept;
+ 	SdlInputWidgetPair(const SdlInputWidgetPair& other) = delete;
+ 	~SdlInputWidgetPair() = default;
+@@ -62,8 +62,8 @@ class SdlInputWidgetPair
+   protected:
+ 	[[nodiscard]] bool update_input_text(const std::string& txt);
+ 
+-	Uint32 _vpadding = 5;
+-	Uint32 _hpadding = 10;
++	float _vpadding = 5.0f;
++	float _hpadding = 10.0f;
+ 
+   private:
+ 	Uint32 _flags{};
+diff --git a/client/SDL/SDL3/dialogs/sdl_input_widget_pair_list.cpp b/client/SDL/SDL3/dialogs/sdl_input_widget_pair_list.cpp
+index 36f30a4..b716306 100644
+--- a/client/SDL/SDL3/dialogs/sdl_input_widget_pair_list.cpp
++++ b/client/SDL/SDL3/dialogs/sdl_input_widget_pair_list.cpp
+@@ -18,15 +18,19 @@
+  * limitations under the License.
+  */
+ #include <cassert>
++#include <cinttypes>
+ #include <algorithm>
+ #include <optional>
+ 
+ #include <winpr/cast.h>
++#include <freerdp/log.h>
+ 
+ #include "../sdl_utils.hpp"
+ #include "sdl_widget_list.hpp"
+ #include "sdl_input_widget_pair_list.hpp"
+ 
++#define TAG CLIENT_TAG("SDL.dialogs")
++
+ static const Uint32 vpadding = 5;
+ 
+ SdlInputWidgetPairList::SdlInputWidgetPairList(const std::string& title,
+@@ -42,6 +46,7 @@ SdlInputWidgetPairList::SdlInputWidgetPairList(const std::string& title,
+ 	const size_t widget_width = 300;
+ 	const size_t widget_height = 50;
+ 
++	/* Sizes are given in design units, reset() scales the window for the display */
+ 	const size_t total_width = widget_width + widget_width;
+ 	const size_t input_height = labels.size() * (widget_height + vpadding) + vpadding;
+ 	const size_t total_height = input_height + widget_height;
+@@ -50,17 +55,19 @@ SdlInputWidgetPairList::SdlInputWidgetPairList(const std::string& title,
+ 
+ 	if (reset(title, total_width, total_height))
+ 	{
++		const auto sw = static_cast<size_t>(scaled(widget_width));
++		const auto sh = static_cast<size_t>(scaled(widget_height));
+ 		for (size_t x = 0; x < labels.size(); x++)
+ 		{
+-			auto widget =
+-			    std::make_shared<SdlInputWidgetPair>(_renderer, labels.at(x), initial.at(x),
+-			                                         flags.at(x), x, widget_width, widget_height);
++			auto widget = std::make_shared<SdlInputWidgetPair>(
++			    _renderer, labels.at(x), initial.at(x), flags.at(x), x, sw, sh, _scale.layout);
+ 			m_list.emplace_back(widget);
+ 		}
+ 
+ 		std::ignore = _buttons.populate(
+-		    _renderer, buttonlabels, buttonids, total_width, static_cast<Sint32>(input_height),
+-		    static_cast<Sint32>(widget_width), static_cast<Sint32>(widget_height));
++		    _renderer, buttonlabels, buttonids, static_cast<Sint32>(scaled(total_width)),
++		    static_cast<Sint32>(scaled(input_height)), static_cast<Sint32>(sw),
++		    static_cast<Sint32>(sh), static_cast<Uint32>(scaled(10)));
+ 		_buttons.set_highlight(0);
+ 		m_currentActiveTextInput = selected;
+ 	}
+@@ -152,18 +159,70 @@ int SdlInputWidgetPairList::run(std::vector<std::string>& result)
+ 	if (!_window || !_renderer)
+ 		return -2;
+ 
++	/* The window is hidden until now, so the parent is set before it is mapped. Showing it
++	 * and requesting the activation is what gives the input field the keyboard focus. */
++	if (!present())
++		return -2;
++
+ 	if (!SDL_StartTextInput(_window.get()))
+ 		return -3;
+ 
++	const Uint64 start = SDL_GetTicks();
++	Uint64 lastRaise = start;
++	bool focused = false;
++	bool focusWarned = false;
++	WLog_DBG(TAG, "sdl-dialog: input dialog shown, waiting for keyboard focus");
++
++	auto applyHighlight = [this]()
++	{
++		for (auto& cur : m_list)
++		{
++			if (!cur->set_highlight(false))
++				return false;
++		}
++		auto cur = get(m_currentActiveTextInput);
++		return !cur || cur->set_highlight(true);
++	};
++
+ 	std::optional<SDL_Event> forward;
+ 	try
+ 	{
++		/* Mark the active input right away, not only after the first event */
++		if (!applyHighlight())
++			throw std::exception();
++
+ 		bool running = true;
+ 		while (running)
+ 		{
+ 			if (!update())
+ 				throw std::exception();
+ 
++			/* Some window managers (X11/XWayland) do not focus a new window on map.
++			 * Ask again for a while, until the dialog has the keyboard focus. */
++			const Uint64 now = SDL_GetTicks();
++			if (!focused)
++			{
++				if ((SDL_GetWindowFlags(_window.get()) & SDL_WINDOW_INPUT_FOCUS) != 0)
++				{
++					focused = true;
++					WLog_DBG(TAG, "sdl-dialog: input dialog has keyboard focus after %" PRIu64
++					               " ms",
++					          now - start);
++				}
++				else if ((now - lastRaise) >= 250)
++				{
++					lastRaise = now;
++					if ((now - start) < 5000)
++						std::ignore = SDL_RaiseWindow(_window.get());
++					else if (!focusWarned)
++					{
++						focusWarned = true;
++						WLog_WARN(TAG, "sdl-dialog: input dialog has no keyboard focus, "
++						               "click into the window");
++					}
++				}
++			}
++
+ 			SDL_Event event = {};
+ 			if (!SDL_WaitEventTimeout(&event, 30))
+ 				continue;
+@@ -301,17 +360,8 @@ int SdlInputWidgetPairList::run(std::vector<std::string>& result)
+ 				LastActiveTextInput = m_currentActiveTextInput;
+ 			}
+ 
+-			for (auto& cur : m_list)
+-			{
+-				if (!cur->set_highlight(false))
+-					throw std::exception();
+-			}
+-			auto cur = get(m_currentActiveTextInput);
+-			if (cur)
+-			{
+-				if (!cur->set_highlight(true))
+-					throw std::exception();
+-			}
++			if (!applyHighlight())
++				throw std::exception();
+ 		}
+ 
+ 		for (auto& cur : m_list)
+@@ -331,6 +381,8 @@ int SdlInputWidgetPairList::run(std::vector<std::string>& result)
+ 	if (forward)
+ 		std::ignore = SDL_PushEvent(&*forward);
+ 
++	WLog_DBG(TAG, "sdl-dialog: input dialog closed, result %d", res);
++
+ 	if (!SDL_StopTextInput(_window.get()))
+ 		return -4;
+ 
+diff --git a/client/SDL/SDL3/dialogs/sdl_notice_dialog.cpp b/client/SDL/SDL3/dialogs/sdl_notice_dialog.cpp
+new file mode 100644
+index 0000000..825204e
+--- /dev/null
++++ b/client/SDL/SDL3/dialogs/sdl_notice_dialog.cpp
+@@ -0,0 +1,210 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * SDL Client helper dialogs
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include <atomic>
++#include <cinttypes>
++#include <memory>
++#include <tuple>
++
++#include <freerdp/log.h>
++
++#include "sdl_notice_dialog.hpp"
++#include "sdl_widget_list.hpp"
++
++#define TAG CLIENT_TAG("SDL.notice")
++
++namespace
++{
++class SdlNoticeDialog : public SdlWidgetList
++{
++  public:
++	SdlNoticeDialog(const std::string& title, const std::string& message, SDL_Window* parent)
++	{
++		/* Design units, the window is scaled for the display */
++		const size_t width = 460;
++		const size_t height = 110;
++
++		if (!create(title, width, height, SDL_WINDOW_UTILITY | SDL_WINDOW_NOT_FOCUSABLE))
++			return;
++
++		const float pad = scaled(10);
++		const SDL_FRect rect = { pad, pad, scaled(width) - 2.0f * pad,
++			                     scaled(height) - 2.0f * pad };
++		_text = std::make_unique<SdlWidget>(_renderer, rect);
++		std::ignore = _text->set_wrap(true, width);
++		std::ignore = _text->update_text(message);
++
++		/* The parent is set before the window is mapped, so it is centered on it. It is
++		 * not modal and cannot get the focus, the session keeps the keyboard. */
++		if (parent)
++			std::ignore = SDL_SetWindowParent(_window.get(), parent);
++		std::ignore = present(false);
++	}
++
++	[[nodiscard]] bool valid() const { return _window && _renderer && _text; }
++
++	[[nodiscard]] Uint32 windowId() const { return _window ? SDL_GetWindowID(_window.get()) : 0; }
++
++	[[nodiscard]] bool redraw() { return update(); }
++
++  protected:
++	[[nodiscard]] bool updateInternal() override { return _text->update(); }
++
++  private:
++	std::unique_ptr<SdlWidget> _text;
++};
++
++/* All of the following is only accessed from the SDL main thread */
++/* A raw pointer: it must not be destroyed by a static destructor after SDL_Quit */
++SdlNoticeDialog* g_notice = nullptr;
++uint64_t g_noticeId = 0;
++uintptr_t g_noticeSerial = 0;
++SDL_TimerID g_noticeTimer = 0;
++
++/* The timer fires on another thread */
++std::atomic<uintptr_t> g_serialCounter{ 0 };
++
++Uint32 SDLCALL notice_timeout(void* userdata, WINPR_ATTR_UNUSED SDL_TimerID timerID,
++                              WINPR_ATTR_UNUSED Uint32 intervalMS)
++{
++	/* Only close the notice this timer was started for */
++	struct close_args
++	{
++		uintptr_t serial;
++	};
++	auto args = new close_args{ reinterpret_cast<uintptr_t>(userdata) };
++	if (!SDL_RunOnMainThread(
++	        [](void* ud)
++	        {
++		        std::unique_ptr<close_args> a(static_cast<close_args*>(ud));
++		        if (g_notice && (g_noticeSerial == a->serial))
++		        {
++			        WLog_INFO(TAG, "webauthn-ui: notice timed out");
++			        g_noticeTimer = 0;
++			        delete g_notice;
++			        g_notice = nullptr;
++			        g_noticeId = 0;
++		        }
++	        },
++	        args, false))
++		delete args;
++	return 0;
++}
++
++void notice_close()
++{
++	if (g_noticeTimer != 0)
++	{
++		SDL_RemoveTimer(g_noticeTimer);
++		g_noticeTimer = 0;
++	}
++	delete g_notice;
++	g_notice = nullptr;
++	g_noticeId = 0;
++}
++
++struct show_args
++{
++	uint64_t id = 0;
++	std::string title;
++	std::string message;
++	uint32_t timeoutMS = 0;
++};
++
++struct close_id_args
++{
++	uint64_t id = 0;
++};
++}
++
++void sdl_notice_show(uint64_t id, const std::string& title, const std::string& message,
++                     uint32_t timeoutMS)
++{
++	auto args = new show_args{ id, title, message, timeoutMS };
++	if (!SDL_RunOnMainThread(
++	        [](void* ud)
++	        {
++		        std::unique_ptr<show_args> a(static_cast<show_args*>(ud));
++
++		        /* Only one notice at a time, a new one replaces the old */
++		        notice_close();
++
++		        auto notice =
++		            std::make_unique<SdlNoticeDialog>(a->title, a->message,
++		                                              SdlWidgetList::default_parent());
++		        if (!notice->valid())
++		        {
++			        WLog_WARN(TAG, "webauthn-ui: could not create the notice window");
++			        return;
++		        }
++		        std::ignore = notice->redraw();
++
++		        g_notice = notice.release();
++		        g_noticeId = a->id;
++		        g_noticeSerial = ++g_serialCounter;
++		        if (a->timeoutMS > 0)
++			        g_noticeTimer = SDL_AddTimer(a->timeoutMS, notice_timeout,
++			                                     reinterpret_cast<void*>(g_noticeSerial));
++		        WLog_INFO(TAG, "webauthn-ui: notice opened (id %" PRIu64 ", timeout %" PRIu32 " ms)",
++		                  a->id, a->timeoutMS);
++	        },
++	        args, false))
++		delete args;
++}
++
++void sdl_notice_close(uint64_t id)
++{
++	auto args = new close_id_args{ id };
++	if (!SDL_RunOnMainThread(
++	        [](void* ud)
++	        {
++		        std::unique_ptr<close_id_args> a(static_cast<close_id_args*>(ud));
++		        if (g_notice && (g_noticeId == a->id))
++		        {
++			        notice_close();
++			        WLog_INFO(TAG, "webauthn-ui: notice closed (id %" PRIu64 ")", a->id);
++		        }
++	        },
++	        args, false))
++		delete args;
++}
++
++void sdl_notice_shutdown()
++{
++	notice_close();
++}
++
++bool sdl_notice_handle_event(const SDL_Event& event)
++{
++	if (!g_notice)
++		return false;
++
++	const auto window = SDL_GetWindowFromEvent(&event);
++	if (!window || (SDL_GetWindowID(window) != g_notice->windowId()))
++		return false;
++
++	switch (event.type)
++	{
++		case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
++			notice_close();
++			break;
++		default:
++			std::ignore = g_notice->redraw();
++			break;
++	}
++	return true;
++}
+diff --git a/client/SDL/SDL3/dialogs/sdl_notice_dialog.hpp b/client/SDL/SDL3/dialogs/sdl_notice_dialog.hpp
+new file mode 100644
+index 0000000..0c3adbc
+--- /dev/null
++++ b/client/SDL/SDL3/dialogs/sdl_notice_dialog.hpp
+@@ -0,0 +1,42 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * SDL Client helper dialogs
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <string>
++
++#include <SDL3/SDL.h>
++
++/** A notice is a small window that tells the user to do something (e.g. touch the security key)
++ *  while the operation is running in the background. It does not take the keyboard focus, has
++ *  no buttons and is closed by the caller or by its timeout.
++ *
++ *  sdl_notice_show and sdl_notice_close can be called from any thread, the window is created
++ *  and destroyed on the SDL main thread. sdl_notice_handle_event must be called from the main
++ *  thread for every event of the main loop.
++ */
++void sdl_notice_show(uint64_t id, const std::string& title, const std::string& message,
++                     uint32_t timeoutMS);
++void sdl_notice_close(uint64_t id);
++
++/** Close a notice that is still open. Must be called from the SDL main thread before SDL_Quit. */
++void sdl_notice_shutdown();
++
++/** Redraw the notice on window events and handle its close request.
++ *  @return true if the event belongs to the notice window and was consumed. */
++[[nodiscard]] bool sdl_notice_handle_event(const SDL_Event& event);
+diff --git a/client/SDL/SDL3/dialogs/sdl_select.cpp b/client/SDL/SDL3/dialogs/sdl_select.cpp
+index c295a85..1f6d903 100644
+--- a/client/SDL/SDL3/dialogs/sdl_select.cpp
++++ b/client/SDL/SDL3/dialogs/sdl_select.cpp
+@@ -35,8 +35,8 @@ SdlSelectWidget::SdlSelectWidget(std::shared_ptr<SDL_Renderer>& renderer, const
+                                  const SDL_FRect& rect)
+     : SdlSelectableWidget(renderer, rect)
+ {
+-	_backgroundcolor = { 0x69, 0x66, 0x63, 0xff };
+-	_fontcolor = { 0xd1, 0xcf, 0xcd, 0xff };
++	_backgroundcolor = { 0x4a, 0x48, 0x46, 0xff };
++	_fontcolor = { 0xf2, 0xf0, 0xee, 0xff };
+ 	std::ignore = update_text(label);
+ }
+ 
+diff --git a/client/SDL/SDL3/dialogs/sdl_select_list.cpp b/client/SDL/SDL3/dialogs/sdl_select_list.cpp
+index 9ad5200..b641b73 100644
+--- a/client/SDL/SDL3/dialogs/sdl_select_list.cpp
++++ b/client/SDL/SDL3/dialogs/sdl_select_list.cpp
+@@ -15,18 +15,22 @@ SdlSelectList::SdlSelectList(const std::string& title, const std::vector<std::st
+ 	const size_t height = total_height + widget_height;
+ 	if (reset(title, widget_width, height))
+ 	{
+-		SDL_FRect rect = { 0, 0, widget_width, widget_height };
++		const auto sw = scaled(widget_width);
++		const auto sh = scaled(widget_height);
++		const auto svpad = static_cast<float>(vpadding) * _scale.layout;
++		SDL_FRect rect = { 0, 0, sw, sh };
+ 		for (auto& label : labels)
+ 		{
+ 			_list.emplace_back(_renderer, label, rect);
+-			rect.y += widget_height + vpadding;
++			rect.y += sh + svpad;
+ 		}
+ 
+ 		const std::vector<int> buttonids = { INPUT_BUTTON_ACCEPT, INPUT_BUTTON_CANCEL };
+ 		const std::vector<std::string> buttonlabels = { "accept", "cancel" };
+ 		std::ignore = _buttons.populate(
+-		    _renderer, buttonlabels, buttonids, widget_width, static_cast<Sint32>(total_height),
+-		    static_cast<Sint32>(widget_width / 2), static_cast<Sint32>(widget_height));
++		    _renderer, buttonlabels, buttonids, static_cast<Sint32>(sw),
++		    static_cast<Sint32>(rect.y + svpad), static_cast<Sint32>(sw / 2), static_cast<Sint32>(sh),
++		    static_cast<Uint32>(scaled(10)));
+ 		_buttons.set_highlight(0);
+ 	}
+ }
+@@ -42,6 +46,10 @@ int SdlSelectList::run()
+ 
+ 	if (!_window || !_renderer)
+ 		return -2;
++
++	if (!present())
++		return -2;
++
+ 	try
+ 	{
+ 		while (running)
+diff --git a/client/SDL/SDL3/dialogs/sdl_selectable_widget.cpp b/client/SDL/SDL3/dialogs/sdl_selectable_widget.cpp
+index 12a95a9..166b5e4 100644
+--- a/client/SDL/SDL3/dialogs/sdl_selectable_widget.cpp
++++ b/client/SDL/SDL3/dialogs/sdl_selectable_widget.cpp
+@@ -66,3 +66,8 @@ bool SdlSelectableWidget::updateInternal()
+ 
+ 	return SdlWidget::updateInternal();
+ }
++
++bool SdlSelectableWidget::highlighted() const
++{
++	return _highlight;
++}
+diff --git a/client/SDL/SDL3/dialogs/sdl_selectable_widget.hpp b/client/SDL/SDL3/dialogs/sdl_selectable_widget.hpp
+index f9706b4..5834fa3 100644
+--- a/client/SDL/SDL3/dialogs/sdl_selectable_widget.hpp
++++ b/client/SDL/SDL3/dialogs/sdl_selectable_widget.hpp
+@@ -41,8 +41,9 @@ class SdlSelectableWidget : public SdlWidget
+ 
+   protected:
+ 	[[nodiscard]] bool updateInternal() override;
+-	SDL_Color _highlightcolor = { 0xcd, 0xca, 0x35, 0x60 };
+-	SDL_Color _mouseovercolor = { 0x66, 0xff, 0x66, 0x60 };
++	SDL_Color _highlightcolor = { 0x00, 0x30, 0x70, 0x80 };
++	SDL_Color _mouseovercolor = { 0x30, 0x60, 0x30, 0x80 };
++	[[nodiscard]] bool highlighted() const;
+ 
+   private:
+ 	bool _mouseover = false;
+diff --git a/client/SDL/SDL3/dialogs/sdl_widget.cpp b/client/SDL/SDL3/dialogs/sdl_widget.cpp
+index 59f0576..0df2b86 100644
+--- a/client/SDL/SDL3/dialogs/sdl_widget.cpp
++++ b/client/SDL/SDL3/dialogs/sdl_widget.cpp
+@@ -39,12 +39,47 @@
+ 
+ #define TAG CLIENT_TAG("SDL.widget")
+ 
+-static const Uint32 hpadding = 10;
++/* Text size and horizontal padding in design units (a 96 dpi display), scaled per window. */
++static const float fontsize = 22.0f;
++static const float hpadding = 10.0f;
++
++SdlDialogScale sdl_dialog_scale(SDL_Window* window)
++{
++	SdlDialogScale res;
++	if (!window)
++		return res;
++
++	float density = SDL_GetWindowPixelDensity(window);
++	if (density <= 0.0f)
++		density = 1.0f;
++
++	float display = SDL_GetWindowDisplayScale(window);
++	if (display <= 0.0f)
++		display = 1.0f;
++
++	const char* env = SDL_getenv("FREERDP_SDL_DIALOG_SCALE");
++	if (env)
++	{
++		char* end = nullptr;
++		const auto val = static_cast<float>(SDL_strtod(env, &end));
++		if (end && (end != env) && (val > 0.0f))
++			display = val;
++	}
++
++	/* display is the expected number of pixels per design unit. Stay readable on low
++	 * density displays and do not create absurdly large windows. */
++	display = std::min(std::max(display, 1.0f), 4.0f);
++
++	res.density = density;
++	res.pixels = display;
++	res.layout = display / density;
++	return res;
++}
+ 
+ SdlWidget::SdlWidget(std::shared_ptr<SDL_Renderer>& renderer, const SDL_FRect& rect)
+     : _renderer(renderer),
+       _engine(TTF_CreateRendererTextEngine(renderer.get()), TTF_DestroyRendererTextEngine),
+-      _rect(rect)
++      _rect(rect), _scale(sdl_dialog_scale(SDL_GetRenderWindow(renderer.get())))
+ {
+ 	assert(renderer);
+ 
+@@ -54,7 +89,8 @@ SdlWidget::SdlWidget(std::shared_ptr<SDL_Renderer>& renderer, const SDL_FRect& r
+ 		widget_log_error(false, "SDLResourceManager::get");
+ 	else
+ 	{
+-		_font = std::shared_ptr<TTF_Font>(TTF_OpenFontIO(ops, true, 64), TTF_CloseFont);
++		_font = std::shared_ptr<TTF_Font>(TTF_OpenFontIO(ops, true, fontsize * _scale.pixels),
++		                                  TTF_CloseFont);
+ 		if (!_font)
+ 			widget_log_error(false, "TTF_OpenFontRW");
+ 	}
+@@ -65,7 +101,7 @@ SdlWidget::SdlWidget(std::shared_ptr<SDL_Renderer>& renderer, const SDL_FRect& r
+                      SDL_IOStream* ops)
+     : _renderer(renderer),
+       _engine(TTF_CreateRendererTextEngine(renderer.get()), TTF_DestroyRendererTextEngine),
+-      _rect(rect)
++      _rect(rect), _scale(sdl_dialog_scale(SDL_GetRenderWindow(renderer.get())))
+ {
+ 	if (ops)
+ 	{
+@@ -79,9 +115,10 @@ SdlWidget::SdlWidget(std::shared_ptr<SDL_Renderer>& renderer, const SDL_FRect& r
+ 
+ SdlWidget::SdlWidget(SdlWidget&& other) noexcept
+     : _renderer(std::move(other._renderer)), _backgroundcolor(other._backgroundcolor),
+-      _fontcolor(other._fontcolor), _text(std::move(other._text)), _font(std::move(other._font)),
++      _fontcolor(other._fontcolor), _text_dst(other._text_dst), _text(std::move(other._text)),
++      _font(std::move(other._font)),
+       _image(std::move(other._image)), _engine(std::move(other._engine)), _rect(other._rect),
+-      _wrap(other._wrap), _text_width(other._text_width)
++      _wrap(other._wrap), _text_width(other._text_width), _scale(other._scale)
+ {
+ 	other._font = nullptr;
+ 	other._image = nullptr;
+@@ -107,66 +144,39 @@ std::shared_ptr<SDL_Texture> SdlWidget::render_text(const std::string& text, SDL
+ 		return nullptr;
+ 	}
+ 
+-	if (!_engine)
+-	{
+-		widget_log_error(false, "TTF_CreateRendererTextEngine");
+-		return nullptr;
+-	}
+-
+-	std::unique_ptr<TTF_Text, decltype(&TTF_DestroyText)> txt(
+-	    TTF_CreateText(_engine.get(), _font.get(), text.c_str(), text.size()), TTF_DestroyText);
+-
+-	if (!txt)
+-	{
+-		widget_log_error(false, "TTF_CreateText");
+-		return nullptr;
+-	}
+-	int w = 0;
+-	int h = 0;
+-	if (!TTF_GetTextSize(txt.get(), &w, &h))
+-	{
+-		widget_log_error(false, "TTF_GetTextSize");
+-		return nullptr;
+-	}
+-
+-	src.w = static_cast<float>(w);
+-	src.h = static_cast<float>(h);
+-	/* Do some magic:
++	/* The text is rendered with a font sized for the display, so draw it 1:1 (the renderer
++	 * scale takes care of the pixel density). Then:
+ 	 * - Add padding before and after text
++	 * - center it vertically
+ 	 * - if text is too long only show the last elements
+-	 * - if text is too short only update used space
+ 	 */
+-	dst = _rect;
+-	dst.x += hpadding;
+-	dst.w -= 2 * hpadding;
+-	const float scale = dst.h / src.h;
+-	const float sws = (src.w) * scale;
+-	const float dws = (dst.w) / scale;
+-	dst.w = std::min(dst.w, sws);
+-	if (src.w > dws)
++	const float density = _scale.density;
++	const float pad = hpadding * _scale.layout;
++	src = { 0.0f, 0.0f, static_cast<float>(surface->w), static_cast<float>(surface->h) };
++	dst = { _rect.x + pad, 0.0f, src.w / density, src.h / density };
++	dst.y = _rect.y + (_rect.h - dst.h) / 2.0f;
++
++	const float avail = _rect.w - 2.0f * pad;
++	if (dst.w > avail)
+ 	{
+-		src.x = src.w - dws;
+-		src.w = dws;
++		const float cut = (dst.w - avail) * density;
++		src.x = cut;
++		src.w -= cut;
++		dst.w = avail;
+ 	}
+ 	return texture;
+ }
+ 
+-static float scale(float dw, float dh)
+-{
+-	const auto scale = dh / dw;
+-	const auto dr = dh * scale;
+-	return dr;
+-}
+-
+ std::shared_ptr<SDL_Texture> SdlWidget::render_text_wrapped(const std::string& text,
+                                                             SDL_Color fgcolor, SDL_FRect& src,
+                                                             SDL_FRect& dst) const
+ {
+-	assert(_text_width < INT32_MAX);
++	const float density = _scale.density;
++	const float pad = hpadding * _scale.layout;
++	const auto wrapwidth = std::max(1, static_cast<int>((_rect.w - 2.0f * pad) * density));
+ 
+ 	auto surface = std::shared_ptr<SDL_Surface>(
+-	    TTF_RenderText_Blended_Wrapped(_font.get(), text.c_str(), 0, fgcolor,
+-	                                   static_cast<int>(_text_width)),
++	    TTF_RenderText_Blended_Wrapped(_font.get(), text.c_str(), 0, fgcolor, wrapwidth),
+ 	    SDL_DestroySurface);
+ 	if (!surface)
+ 	{
+@@ -174,8 +184,7 @@ std::shared_ptr<SDL_Texture> SdlWidget::render_text_wrapped(const std::string& t
+ 		return nullptr;
+ 	}
+ 
+-	src.w = static_cast<float>(surface->w);
+-	src.h = static_cast<float>(surface->h);
++	src = { 0.0f, 0.0f, static_cast<float>(surface->w), static_cast<float>(surface->h) };
+ 
+ 	auto texture = std::shared_ptr<SDL_Texture>(
+ 	    SDL_CreateTextureFromSurface(_renderer.get(), surface.get()), SDL_DestroyTexture);
+@@ -185,17 +194,13 @@ std::shared_ptr<SDL_Texture> SdlWidget::render_text_wrapped(const std::string& t
+ 		return nullptr;
+ 	}
+ 
+-	/* Do some magic:
+-	 * - Add padding before and after text
+-	 * - if text is too long only show the last elements
+-	 * - if text is too short only update used space
+-	 */
+-	dst = _rect;
+-	dst.x += hpadding;
+-	dst.w -= 2 * hpadding;
+-	auto dh = scale(src.w, src.h);
+-	dst.h = std::min<float>(dh, dst.h);
+-
++	/* Draw 1:1 at the top of the widget, clip what does not fit. */
++	dst = { _rect.x + pad, _rect.y, src.w / density, src.h / density };
++	if (dst.h > _rect.h)
++	{
++		dst.h = _rect.h;
++		src.h = dst.h * density;
++	}
+ 	return texture;
+ }
+ 
+@@ -271,6 +276,11 @@ const SDL_FRect& SdlWidget::rect() const
+ 	return _rect;
+ }
+ 
++const SdlDialogScale& SdlWidget::dialogScale() const
++{
++	return _scale;
++}
++
+ bool SdlWidget::clear() const
+ {
+ 	if (!_renderer)
+@@ -298,6 +308,7 @@ bool SdlWidget::update()
+ bool SdlWidget::update_text(const std::string& text)
+ {
+ 	_text = text;
++	_text_dst = { _rect.x + hpadding * _scale.layout, _rect.y, 0.0f, _rect.h };
+ 	if (_text.empty())
+ 		return true;
+ 
+@@ -326,6 +337,7 @@ bool SdlWidget::update_text(const std::string& text)
+ 		texture = render_text(_text, _fontcolor, src, dst);
+ 	if (!texture)
+ 		return false;
++	_text_dst = dst;
+ 
+ 	const auto rc = SDL_RenderTexture(_renderer.get(), texture.get(), &src, &dst);
+ 	return !widget_log_error(rc, "SDL_RenderCopy");
+diff --git a/client/SDL/SDL3/dialogs/sdl_widget.hpp b/client/SDL/SDL3/dialogs/sdl_widget.hpp
+index 1e13326..a4b6b41 100644
+--- a/client/SDL/SDL3/dialogs/sdl_widget.hpp
++++ b/client/SDL/SDL3/dialogs/sdl_widget.hpp
+@@ -45,6 +45,23 @@ typedef SSIZE_T ssize_t;
+ #define noexcept
+ #endif
+ 
++/** Scale factors of a dialog window.
++ *
++ * layout:  window units per design unit (the dialogs are designed for a 96 dpi display)
++ * density: renderer pixels per window unit (SDL_GetWindowPixelDensity)
++ * pixels:  renderer pixels per design unit, used for font sizes (layout * density)
++ */
++struct SdlDialogScale
++{
++	float layout = 1.0f;
++	float density = 1.0f;
++	float pixels = 1.0f;
++};
++
++/** Detect the scale of a dialog window from the display content scale and the pixel density.
++ *  FREERDP_SDL_DIALOG_SCALE=<float> overrides the detected display scale. */
++SdlDialogScale sdl_dialog_scale(SDL_Window* window);
++
+ class SdlWidget
+ {
+   public:
+@@ -66,6 +83,7 @@ class SdlWidget
+ 	[[nodiscard]] bool wrap() const;
+ 	[[nodiscard]] bool set_wrap(bool wrap = true, size_t width = 0);
+ 	[[nodiscard]] const SDL_FRect& rect() const;
++	[[nodiscard]] const SdlDialogScale& dialogScale() const;
+ 
+ 	[[nodiscard]] bool update();
+ 
+@@ -76,14 +94,15 @@ class SdlWidget
+   protected:
+ 	std::shared_ptr<SDL_Renderer> _renderer;
+ 	SDL_Color _backgroundcolor = { 0x56, 0x56, 0x56, 0xff };
+-	SDL_Color _fontcolor = { 0xd1, 0xcf, 0xcd, 0xff };
++	SDL_Color _fontcolor = { 0xf2, 0xf0, 0xee, 0xff };
++	SDL_FRect _text_dst = {};
+ 	mutable std::string _text;
+ 
+ 	virtual bool clear() const;
+ 	virtual bool updateInternal();
++	[[nodiscard]] bool draw_rect(const SDL_FRect& rect, SDL_Color color) const;
+ 
+   private:
+-	[[nodiscard]] bool draw_rect(const SDL_FRect& rect, SDL_Color color) const;
+ 	[[nodiscard]] std::shared_ptr<SDL_Texture>
+ 	render_text(const std::string& text, SDL_Color fgcolor, SDL_FRect& src, SDL_FRect& dst) const;
+ 	[[nodiscard]] std::shared_ptr<SDL_Texture> render_text_wrapped(const std::string& text,
+@@ -97,4 +116,5 @@ class SdlWidget
+ 	SDL_FRect _rect = {};
+ 	bool _wrap = false;
+ 	size_t _text_width = 0;
++	SdlDialogScale _scale = {};
+ };
+diff --git a/client/SDL/SDL3/dialogs/sdl_widget_list.cpp b/client/SDL/SDL3/dialogs/sdl_widget_list.cpp
+index a83c101..92f1a54 100644
+--- a/client/SDL/SDL3/dialogs/sdl_widget_list.cpp
++++ b/client/SDL/SDL3/dialogs/sdl_widget_list.cpp
+@@ -1,24 +1,102 @@
++#include <cmath>
++#include <tuple>
++
++#include <freerdp/log.h>
++
+ #include "sdl_widget_list.hpp"
+ #include "sdl_blend_mode_guard.hpp"
+ 
++#define TAG CLIENT_TAG("SDL.widgetlist")
++
+ SdlWidgetList::~SdlWidgetList() = default;
+ 
+ bool SdlWidgetList::reset(const std::string& title, size_t width, size_t height)
++{
++	return create(title, width, height, 0);
++}
++
++bool SdlWidgetList::create(const std::string& title, size_t width, size_t height,
++                           SDL_WindowFlags extraFlags)
+ {
+ 	auto w = WINPR_ASSERTING_INT_CAST(int, width);
+ 	auto h = WINPR_ASSERTING_INT_CAST(int, height);
+ 	SDL_Renderer* renderer = nullptr;
+ 	SDL_Window* window = nullptr;
+-	auto rc = SDL_CreateWindowAndRenderer(title.c_str(), w, h,
+-	                                      SDL_WINDOW_MOUSE_FOCUS | SDL_WINDOW_INPUT_FOCUS |
+-	                                          SDL_WINDOW_ALWAYS_ON_TOP | SDL_WINDOW_UTILITY |
+-	                                          SDL_WINDOW_INPUT_FOCUS | SDL_WINDOW_MOUSE_FOCUS,
+-	                                      &window, &renderer);
++
++	/* Create the window hidden: it is sized for the display below, and the callers set the
++	 * parent before it is mapped, otherwise some window managers do not give a new window
++	 * the keyboard focus. */
++	auto rc = SDL_CreateWindowAndRenderer(
++	    title.c_str(), w, h,
++	    SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_ALWAYS_ON_TOP | extraFlags,
++	    &window, &renderer);
+ 	_renderer = std::shared_ptr<SDL_Renderer>(renderer, SDL_DestroyRenderer);
+ 	_window = std::shared_ptr<SDL_Window>(window, SDL_DestroyWindow);
+ 	if (!rc)
++	{
+ 		widget_log_error(rc, "SDL_CreateWindowAndRenderer");
+-	return rc;
++		return false;
++	}
++
++	_scale = sdl_dialog_scale(window);
++
++	/* Widgets are laid out in window units, the renderer works in pixels */
++	if (!SDL_SetRenderScale(renderer, _scale.density, _scale.density))
++		widget_log_error(false, "SDL_SetRenderScale");
++
++	const auto sw = static_cast<int>(std::ceil(static_cast<float>(w) * _scale.layout));
++	const auto sh = static_cast<int>(std::ceil(static_cast<float>(h) * _scale.layout));
++	if (!SDL_SetWindowSize(window, sw, sh))
++		widget_log_error(false, "SDL_SetWindowSize");
++	std::ignore = SDL_SyncWindow(window);
++
++	WLog_DBG(TAG,
++	          "sdl-dialog: dialog '%s' %dx%d window units (design %dx%d), layout scale %.2f, "
++	          "pixel density %.2f, font scale %.2f",
++	          title.c_str(), sw, sh, w, h, static_cast<double>(_scale.layout),
++	          static_cast<double>(_scale.density), static_cast<double>(_scale.pixels));
++	return true;
++}
++
++float SdlWidgetList::scaled(size_t value) const
++{
++	return std::ceil(static_cast<float>(value) * _scale.layout);
++}
++
++bool SdlWidgetList::present(bool focus)
++{
++	if (!_window)
++		return false;
++
++	if (!SDL_ShowWindow(_window.get()))
++	{
++		widget_log_error(false, "SDL_ShowWindow");
++		return false;
++	}
++
++	/* Not being able to raise the window is not fatal, the user can still click it */
++	if (focus && !SDL_RaiseWindow(_window.get()))
++		widget_log_error(false, "SDL_RaiseWindow");
++	return true;
++}
++
++SDL_Window* SdlWidgetList::default_parent()
++{
++	auto parent = SDL_GetMouseFocus();
++	if (!parent)
++		parent = SDL_GetKeyboardFocus();
++	if (parent)
++		return parent;
++
++	int count = 0;
++	SDL_Window** windows = SDL_GetWindows(&count);
++	if (windows)
++	{
++		if (count > 0)
++			parent = windows[0];
++		SDL_free(windows);
++	}
++	return parent;
+ }
+ 
+ bool SdlWidgetList::visible() const
+diff --git a/client/SDL/SDL3/dialogs/sdl_widget_list.hpp b/client/SDL/SDL3/dialogs/sdl_widget_list.hpp
+index ab3a582..3277340 100644
+--- a/client/SDL/SDL3/dialogs/sdl_widget_list.hpp
++++ b/client/SDL/SDL3/dialogs/sdl_widget_list.hpp
+@@ -6,6 +6,7 @@
+ #include <winpr/assert.h>
+ 
+ #include "sdl_buttons.hpp"
++#include "sdl_widget.hpp"
+ 
+ class SdlWidgetList
+ {
+@@ -22,7 +23,20 @@ class SdlWidgetList
+ 
+ 	[[nodiscard]] virtual bool visible() const;
+ 
++	/** Find a window the dialogs should be a child of: the one with mouse or keyboard focus,
++	 *  otherwise any window of the application. */
++	[[nodiscard]] static SDL_Window* default_parent();
++
+   protected:
++	/** Create the (hidden) window. A window is sized in design units and then scaled for the
++	 *  display it is on. Use present() to show it once it has its parent. */
++	[[nodiscard]] bool create(const std::string& title, size_t width, size_t height,
++	                          SDL_WindowFlags extraFlags);
++	/** Show the window and ask the window manager to give it the keyboard focus. */
++	[[nodiscard]] bool present(bool focus = true);
++	/** Scale a size in design units to window units */
++	[[nodiscard]] float scaled(size_t value) const;
++
+ 	[[nodiscard]] bool update();
+ 	[[nodiscard]] virtual bool clearWindow();
+ 	[[nodiscard]] virtual bool updateInternal() = 0;
+@@ -30,5 +44,6 @@ class SdlWidgetList
+ 	std::shared_ptr<SDL_Window> _window;
+ 	std::shared_ptr<SDL_Renderer> _renderer;
+ 	SdlButtonList _buttons;
++	SdlDialogScale _scale{};
+ 	SDL_Color _backgroundcolor{ 0x38, 0x36, 0x35, 0xff };
+ };
+diff --git a/client/SDL/SDL3/sdl_channels.cpp b/client/SDL/SDL3/sdl_channels.cpp
+index ac358dd..eab7193 100644
+--- a/client/SDL/SDL3/sdl_channels.cpp
++++ b/client/SDL/SDL3/sdl_channels.cpp
+@@ -31,6 +31,7 @@
+ #include "sdl_channels.hpp"
+ #include "sdl_context.hpp"
+ #include "sdl_disp.hpp"
++#include "dialogs/sdl_notice_dialog.hpp"
+ 
+ void sdl_OnChannelConnectedEventHandler(void* context, const ChannelConnectedEventArgs* e)
+ {
+@@ -123,34 +124,11 @@ void sdl_OnUserNotificationEventHandler(void* context, const UserNotificationEve
+ 	if (strcmp(e->e.Sender, RDPEWA_CHANNEL_NAME) != 0)
+ 		return;
+ 
++	/* This is called by the rdpewa channel thread while it waits for the user to touch the
++	 * security key. A blocking message box would stall the SDL main loop (and the touch),
++	 * so show a notice window that is closed when the operation is done. */
+ 	if (e->cancelPreviousNotification)
+-		return;
+-
+-	struct userdata
+-	{
+-		std::string sender;
+-		std::string message;
+-		uint32_t timeoutMS = 0;
+-	};
+-
+-	auto ud = new struct userdata;
+-	if (e->message)
+-		ud->message = e->message;
+-	if (e->e.Sender)
+-		ud->sender = e->e.Sender;
+-	ud->timeoutMS = e->timeoutMS;
+-
+-	SDL_RunOnMainThread(
+-	    [](void* userdata)
+-	    {
+-		    auto ed = static_cast<struct userdata*>(userdata);
+-		    assert(ed);
+-		    auto parent = SDL_GetMouseFocus();
+-		    if (!parent)
+-			    parent = SDL_GetKeyboardFocus();
+-		    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, ed->sender.c_str(),
+-		                             ed->message.c_str(), parent);
+-		    delete ed;
+-	    },
+-	    ud, false);
++		sdl_notice_close(e->messageID);
++	else
++		sdl_notice_show(e->messageID, "Security key", e->message ? e->message : "", 0);
+ }
+diff --git a/client/SDL/SDL3/sdl_freerdp.cpp b/client/SDL/SDL3/sdl_freerdp.cpp
+index f3eb055..a4affef 100644
+--- a/client/SDL/SDL3/sdl_freerdp.cpp
++++ b/client/SDL/SDL3/sdl_freerdp.cpp
+@@ -67,6 +67,7 @@
+ 
+ #include "dialogs/sdl_connection_dialog_hider.hpp"
+ #include "dialogs/sdl_dialogs.hpp"
++#include "dialogs/sdl_notice_dialog.hpp"
+ #include "scoped_guard.hpp"
+ #include "sdl_channels.hpp"
+ #include "sdl_freerdp.hpp"
+@@ -183,6 +184,11 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 
+ 				WLog_Print(sdl->getWLog(), WLOG_TRACE, "got event %s [0x%08" PRIx32 "]",
+ 				           sdl::utils::toString(windowEvent.type).c_str(), windowEvent.type);
++				/* The notice window (e.g. "touch the security key") is not part of the
++				 * session, it only needs to be painted. */
++				if (sdl_notice_handle_event(windowEvent))
++					continue;
++
+ 				/* The connection dialog paints on window events, so let it see them even
+ 				 * after the session is gone: it may still show an error message. */
+ 				if (sdl->getDialog().handleEvent(windowEvent))
+@@ -733,6 +739,7 @@ int main(int argc, char* argv[])
+ 		    sdl->cleanup();
+ 		    freerdp_del_signal_cleanup_handler(sdl->context(), sdl_term_handler);
+ 		    sdl_dialogs_uninit();
++		    sdl_notice_shutdown();
+ 		    SDL_Quit();
+ 	    });
+ 	if (!freerdp_add_signal_cleanup_handler(sdl->context(), sdl_term_handler))
+-- 
+2.56.1
+

@@ -1,4 +1,4 @@
-From 533fa8d99a4b1ef2f462838cdd37faa30e541416 Mon Sep 17 00:00:00 2001
+From 41621d7ebb2c1ae13cdba722998193d31b2e4b71 Mon Sep 17 00:00:00 2001
 From: Nordwind Lab <lab@invalid>
 Date: Tue, 1 Dec 2026 16:07:40 +0100
 Subject: [PATCH] core: try RDP Shortpath for managed networks behind the ARM
@@ -16,12 +16,12 @@ The SYN carries a correlation id like the Windows client's, and every step
 is logged at INFO with the prefix 'shortpath:'.
 ---
  libfreerdp/core/gateway/arm.c    |  17 +
- libfreerdp/core/multitransport.c | 643 ++++++++++++++++++++++++++++++-
+ libfreerdp/core/multitransport.c | 670 ++++++++++++++++++++++++++++++-
  libfreerdp/core/rdpemt.c         |  98 ++++-
  libfreerdp/core/rdpemt.h         |  12 +
  libfreerdp/core/rdpudp.c         |  23 +-
  libfreerdp/core/rdpudp.h         |   4 +
- 6 files changed, 788 insertions(+), 9 deletions(-)
+ 6 files changed, 815 insertions(+), 9 deletions(-)
 
 diff --git a/libfreerdp/core/gateway/arm.c b/libfreerdp/core/gateway/arm.c
 index b15bb12..625649f 100644
@@ -53,10 +53,10 @@ index b15bb12..625649f 100644
  
  	/* redirectedServerCert */
 diff --git a/libfreerdp/core/multitransport.c b/libfreerdp/core/multitransport.c
-index c898746..326039c 100644
+index c898746..823f7ef 100644
 --- a/libfreerdp/core/multitransport.c
 +++ b/libfreerdp/core/multitransport.c
-@@ -17,8 +17,15 @@
+@@ -17,8 +17,16 @@
   * limitations under the License.
   */
  
@@ -69,10 +69,11 @@ index c898746..326039c 100644
 +#include <winpr/print.h>
 +#include <winpr/rpc.h>
 +#include <winpr/string.h>
++#include <winpr/sysinfo.h>
  #include <winpr/synch.h>
  #include <winpr/winsock.h>
  #include <freerdp/config.h>
-@@ -55,6 +62,23 @@ typedef struct
+@@ -55,6 +63,25 @@ typedef struct
  	size_t length;
  } mt_event;
  
@@ -82,6 +83,8 @@ index c898746..326039c 100644
 +#define SHORTPATH_MAX_CANDIDATES 8
 +/* Per candidate, from the first SYN until the server accepts the tunnel. */
 +#define SHORTPATH_CANDIDATE_TIMEOUT_MS 3000
++/* For the whole attempt, all candidates together. */
++#define SHORTPATH_TOTAL_BUDGET_MS 10000
 +/* Payload bytes logged at most */
 +#define SHORTPATH_LOG_MAX 2048
 +
@@ -96,7 +99,7 @@ index c898746..326039c 100644
  struct rdp_multitransport
  {
  	rdpRdp* rdp;
-@@ -89,6 +113,20 @@ struct rdp_multitransport
+@@ -89,6 +116,21 @@ struct rdp_multitransport
  	/* Set by the tunnel thread when it could not queue an event, received data that was
  	 * acknowledged to the server already among them. Accessed with Interlocked functions. */
  	LONG tunnelEventLost;
@@ -110,6 +113,7 @@ index c898746..326039c 100644
 +	size_t candidateCount;
 +	size_t candidateNext;
 +	BOOL shortpathPending;
++	UINT64 shortpathStartMS;
 +	BOOL shortpathInUse;
 +	UINT32 shortpathReqId;
 +	BYTE shortpathCookie[RDPUDP_COOKIE_LEN];
@@ -117,7 +121,7 @@ index c898746..326039c 100644
  };
  
  enum
-@@ -100,6 +138,54 @@ enum
+@@ -100,6 +142,54 @@ enum
  
  #define TAG FREERDP_TAG("core.multitransport")
  
@@ -172,7 +176,7 @@ index c898746..326039c 100644
  state_run_t multitransport_recv_request(rdpMultitransport* multi, wStream* s)
  {
  	WINPR_ASSERT(multi);
-@@ -124,6 +210,12 @@ state_run_t multitransport_recv_request(rdpMultitransport* multi, wStream* s)
+@@ -124,6 +214,12 @@ state_run_t multitransport_recv_request(rdpMultitransport* multi, wStream* s)
  	Stream_Read_UINT16(s, reserved);       /* reserved (2 bytes) */
  	cookie = Stream_ConstPointer(s);
  	Stream_Seek(s, RDPUDP_COOKIE_LEN); /* securityCookie (16 bytes) */
@@ -185,7 +189,7 @@ index c898746..326039c 100644
  	if (reserved != 0)
  	{
  		/*
-@@ -142,7 +234,12 @@ state_run_t multitransport_recv_request(rdpMultitransport* multi, wStream* s)
+@@ -142,7 +238,12 @@ state_run_t multitransport_recv_request(rdpMultitransport* multi, wStream* s)
  	}
  
  	WINPR_ASSERT(multi->MtRequest);
@@ -199,7 +203,7 @@ index c898746..326039c 100644
  }
  
  WINPR_ATTR_NODISCARD
-@@ -371,6 +468,516 @@ static BOOL multitransport_resolve_server(const rdpSettings* settings,
+@@ -371,6 +472,539 @@ static BOOL multitransport_resolve_server(const rdpSettings* settings,
  	return rc;
  }
  
@@ -440,6 +444,21 @@ index c898746..326039c 100644
 +	return isxdigit((unsigned char)c) || (c == '.') || (c == ':') || (c == '[') || (c == ']');
 +}
 +
++/* The integer value 1-65535 of the member "port" (key compared case-insensitive), or 0 */
++WINPR_ATTR_NODISCARD
++static UINT16 shortpath_json_port(const WINPR_JSON* object)
++{
++	if (!object || !WINPR_JSON_IsObject(object))
++		return 0;
++	const WINPR_JSON* item = WINPR_JSON_GetObjectItem(object, "port");
++	if (!item || !WINPR_JSON_IsNumber(item))
++		return 0;
++	const double value = WINPR_JSON_GetNumberValue(item);
++	if ((value < 1.0) || (value > 65535.0) || (value != (double)(UINT32)value))
++		return 0;
++	return (UINT16)value;
++}
++
 +/* The payload's format is not documented: every token that looks like an IPv4 address (with an
 + * optional :port) or like an IPv6 address becomes a candidate, a "port" field names the port
 + * of all of them. Whatever is found or ignored is logged. */
@@ -455,43 +474,33 @@ index c898746..326039c 100644
 +		return;
 +	}
 +
++	/* The port is only taken from a JSON member named exactly "port" with an integer value */
++	UINT16 port = SHORTPATH_DEFAULT_PORT;
 +	size_t jsonStart = 0;
 +	while ((jsonStart < length) && (text[jsonStart] != '{') && (text[jsonStart] != '['))
 +		jsonStart++;
++	WINPR_JSON* json = nullptr;
 +	if (jsonStart < length)
-+	{
-+		WINPR_JSON* json = WINPR_JSON_ParseWithLength(&text[jsonStart], length - jsonStart);
-+		WLog_INFO(TAG, "shortpath: the request payload %s JSON from offset %" PRIuz,
-+		          json ? "parses as" : "does not parse as", jsonStart);
-+		WINPR_JSON_Delete(json);
-+	}
++		json = WINPR_JSON_ParseWithLength(&text[jsonStart], length - jsonStart);
++	if (!json)
++		WLog_INFO(TAG, "shortpath: the request payload is not valid JSON, no port from there");
 +	else
-+		WLog_INFO(TAG, "shortpath: the request payload holds no JSON object or array");
-+
-+	UINT16 port = SHORTPATH_DEFAULT_PORT;
-+	for (size_t x = 0; x + 4 <= length; x++)
 +	{
-+		if (_strnicmp(&text[x], "port", 4) != 0)
-+			continue;
-+		size_t y = x + 4;
-+		while ((y < length) && strchr("\"' \t:=", text[y]) && (text[y] != '\0'))
-+			y++;
-+		UINT32 value = 0;
-+		size_t digits = 0;
-+		while ((y < length) && isdigit((unsigned char)text[y]) && (digits < 6))
++		UINT16 found = 0;
++		if (WINPR_JSON_IsObject(json))
++			found = shortpath_json_port(json);
++		else if (WINPR_JSON_IsArray(json))
 +		{
-+			value = value * 10 + (UINT32)(text[y] - '0');
-+			y++;
-+			digits++;
++			const size_t count = WINPR_JSON_GetArraySize(json);
++			for (size_t x = 0; (x < count) && (found == 0); x++)
++				found = shortpath_json_port(WINPR_JSON_GetArrayItem(json, x));
 +		}
-+		if ((digits > 0) && (value > 0) && (value <= UINT16_MAX))
++		if (found != 0)
 +		{
-+			port = (UINT16)value;
-+			WLog_INFO(TAG, "shortpath: the request payload names port %" PRIu16
-+			               " at offset %" PRIuz,
-+			          port, x);
-+			break;
++			port = found;
++			WLog_INFO(TAG, "shortpath: the request payload names port %" PRIu16, port);
 +		}
++		WINPR_JSON_Delete(json);
 +	}
 +
 +	size_t tokens = 0;
@@ -516,7 +525,7 @@ index c898746..326039c 100644
 +		if (((dots == 3) && (colons <= 1)) || ((dots == 0) && (colons >= 2)))
 +		{
 +			tokens++;
-+			shortpath_add_candidate(multi, &text[x], end - x, port, "request payload", FALSE);
++			shortpath_add_candidate(multi, &text[x], end - x, port, "request payload", TRUE);
 +		}
 +		x = end;
 +	}
@@ -599,13 +608,24 @@ index c898746..326039c 100644
 +
 +	while (multi->candidateNext < multi->candidateCount)
 +	{
++		const UINT64 elapsed = GetTickCount64() - multi->shortpathStartMS;
++		if (elapsed >= SHORTPATH_TOTAL_BUDGET_MS)
++		{
++			WLog_INFO(TAG,
++			          "shortpath: stopping, the overall budget of %u ms is used up after %" PRIu64
++			          " ms",
++			          (unsigned)SHORTPATH_TOTAL_BUDGET_MS, elapsed);
++			return FALSE;
++		}
++		const UINT32 remaining = (UINT32)(SHORTPATH_TOTAL_BUDGET_MS - elapsed);
++		const UINT32 timeout = MIN((UINT32)SHORTPATH_CANDIDATE_TIMEOUT_MS, remaining);
 +		const size_t index = multi->candidateNext++;
 +		const shortpath_candidate* candidate = &multi->candidates[index];
 +		WLog_INFO(TAG,
 +		          "shortpath: trying candidate #%" PRIuz "/%" PRIuz " %s (source: %s) for request "
 +		          "%" PRIu32 ", timeout %" PRIu32 " ms",
 +		          index + 1, multi->candidateCount, candidate->name, candidate->source,
-+		          multi->shortpathReqId, (UINT32)SHORTPATH_CANDIDATE_TIMEOUT_MS);
++		          multi->shortpathReqId, timeout);
 +
 +		rdpEmt* emt = rdpemt_new(WLog_Get(TAG), multi->shortpathReqId, multi->shortpathCookie,
 +		                         freerdp_settings_get_string(rdp->settings, FreeRDP_ServerHostname),
@@ -615,7 +635,7 @@ index c898746..326039c 100644
 +			WLog_WARN(TAG, "shortpath: could not create a tunnel for %s", candidate->name);
 +			continue;
 +		}
-+		rdpemt_set_shortpath(emt, SHORTPATH_CANDIDATE_TIMEOUT_MS, multi->shortpathCorrelationId);
++		rdpemt_set_shortpath(emt, timeout, multi->shortpathCorrelationId);
 +
 +		EnterCriticalSection(&multi->lock);
 +		multi->reliable = emt;
@@ -641,6 +661,12 @@ index c898746..326039c 100644
 +{
 +	WINPR_ASSERT(multi);
 +	const rdpSettings* settings = multi->rdp->settings;
++
++	if (freerdp_settings_get_uint32(settings, FreeRDP_ProxyType) != PROXY_TYPE_NONE)
++	{
++		WLog_INFO(TAG, "shortpath: UDP is not attempted because a proxy is configured");
++		return FALSE;
++	}
 +
 +	if (!freerdp_settings_get_bool(settings, FreeRDP_GatewayArmTransport))
 +	{
@@ -701,6 +727,7 @@ index c898746..326039c 100644
 +	memcpy(multi->shortpathCookie, cookie, sizeof(multi->shortpathCookie));
 +	shortpath_make_correlation_id(multi);
 +	multi->shortpathPending = TRUE;
++	multi->shortpathStartMS = GetTickCount64();
 +	if (!shortpath_try_next(multi))
 +	{
 +		WLog_INFO(TAG,
@@ -716,7 +743,7 @@ index c898746..326039c 100644
  WINPR_ATTR_NODISCARD
  static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT32 reqId,
                                                   UINT16 reqProto, const BYTE* cookie)
-@@ -432,6 +1039,8 @@ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT3
+@@ -432,6 +1066,8 @@ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT3
  	const TRANSPORT_LAYER layer = transport_get_layer(rdp->transport);
  	if ((layer == TRANSPORT_LAYER_TSG) || (layer == TRANSPORT_LAYER_TSG_TLS))
  	{
@@ -725,7 +752,7 @@ index c898746..326039c 100644
  		WLog_INFO(TAG, "declining UDP, the main connection goes through a gateway");
  		return multitransport_decline(multi, reqId);
  	}
-@@ -562,6 +1171,20 @@ static BOOL multitransport_handle_event(rdpMultitransport* multi, mt_event* ev)
+@@ -562,6 +1198,20 @@ static BOOL multitransport_handle_event(rdpMultitransport* multi, mt_event* ev)
  
  			/* [MS-RDPBCGR] 2.2.15.2: S_OK only goes to a server that does Soft-Sync. Without
  			 * it, success is not reported at all. */
@@ -746,7 +773,7 @@ index c898746..326039c 100644
  			if (multitransport_soft_sync(multi))
  			{
  				if (!multitransport_client_send_response(multi, reqId, S_OK))
-@@ -598,12 +1221,28 @@ static BOOL multitransport_handle_event(rdpMultitransport* multi, mt_event* ev)
+@@ -598,12 +1248,28 @@ static BOOL multitransport_handle_event(rdpMultitransport* multi, mt_event* ev)
  			 * transport, and the client reconnects. */
  			if (wasReady)
  			{
@@ -775,7 +802,7 @@ index c898746..326039c 100644
  			if (!responseSent)
  			{
  				if (!multitransport_client_send_response(multi, reqId, E_ABORT))
-@@ -716,6 +1355,8 @@ void multitransport_reset(rdpMultitransport* multi)
+@@ -716,6 +1382,8 @@ void multitransport_reset(rdpMultitransport* multi)
  	multi->reliableResponseSent = FALSE;
  	LeaveCriticalSection(&multi->lock);
  	multi->endedConnection = FALSE;
@@ -1080,3 +1107,6 @@ index 053ac68..c1278e5 100644
  /** Opens the socket and sends the SYN. */
  WINPR_ATTR_NODISCARD
  FREERDP_LOCAL BOOL rdpudp_connect(rdpUdp* udp, const struct sockaddr* addr, size_t addrlen);
+-- 
+2.56.1
+
