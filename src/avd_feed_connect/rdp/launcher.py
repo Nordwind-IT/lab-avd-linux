@@ -14,6 +14,7 @@ import uuid
 from datetime import datetime, timezone
 
 from .. import config
+from ..auth import broker
 from .security import resolve_security
 from .resources import (set_rdp_dynamic_resolution, set_rdp_multimon,
                         set_rdp_drivestoredirect)
@@ -213,7 +214,8 @@ class RdpLauncher:
         self.sdl_libs = config.SDL_LIBS if sdl_libs is None else sdl_libs
 
     def launch(self, path, upn=""):
-        env = dict(os.environ)
+        # With the broker switched off FreeRDP must not ask it either.
+        env = broker.child_env(os.environ)
         # Only inject SDL_LIBS when it actually exists (unpackaged builds); inside
         # the Flatpak the loader finds the bundled libs via rpath.
         if self.sdl_libs and os.path.isdir(self.sdl_libs):

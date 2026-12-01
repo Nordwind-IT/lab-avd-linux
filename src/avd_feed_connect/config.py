@@ -54,7 +54,10 @@ if CLOUD not in CLOUDS:
     CLOUD = "commercial"
 _C = CLOUDS[CLOUD]
 
-SCOPE = f"{_C['resource']} offline_access openid profile"
+# The resource alone (no OIDC/offline_access scopes): what the identity broker is
+# asked for, since it manages refresh tokens itself.
+RESOURCE_SCOPE = _C["resource"]
+SCOPE = f"{RESOURCE_SCOPE} offline_access openid profile"
 DISCOVERY = f"https://{_C['feed']}/api/arm/feeddiscovery"
 LOGIN = f"https://{_C['authority']}/{TENANT}/oauth2/v2.0"
 # Registered redirect for the public MS Remote Desktop client; the browser

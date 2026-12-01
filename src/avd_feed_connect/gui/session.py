@@ -82,6 +82,16 @@ class AccountSession:
                 if self.token and time.monotonic() < self.deadline - 300:
                     return True
                 record = self.client.load_token_record()
+            # The identity broker, when it holds this account, replaces the
+            # refresh-token flow (and works without a stored refresh token).
+            # If it has no usable token, the regular silent refresh follows.
+            # While the broker is used, a stored refresh token is neither used,
+            # rotated nor cleared; it stays as the fallback for the day the
+            # broker is unavailable.
+            tok = self.client.oauth.broker_token()
+            if tok and self.apply_token(tok):
+                self.client.oauth.last_refresh_error = ""
+                return True
             if not record:
                 return False
             try:

@@ -73,3 +73,45 @@ def test_display_name_prefers_alias_then_email_domain_not_workspace(tmp_path, mo
     owner.profile.pop('alias')
     owner.resources = [{'tenant': 'First'}, {'tenant': 'Second'}]
     assert owner.display_name == 'example.com'
+
+
+def _fake_broker(monkeypatch, claims):
+    import base64
+    import json
+    from avd_feed_connect import config
+    from avd_feed_connect.auth import broker
+    seg = lambda obj: base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b'=').decode()
+    monkeypatch.setenv('AVD_BROKER', '1')
+    monkeypatch.setattr(broker, '_broker_is_present', lambda: True)
+    monkeypatch.setattr(broker, '_call_broker', lambda method, request: (
+        {'accounts': [{'username': 'user@example.com', 'homeAccountId': 'o.t'}]}
+        if method == 'getAccounts' else
+        {'brokerTokenResponse': {'accessToken': f'h.{seg(claims)}.s',
+                                 'idToken': f'h.{seg({"aud": config.CLIENT_ID, **claims})}.s'}}))
+
+
+def test_refresh_uses_the_broker_without_a_stored_refresh_token(tmp_path, monkeypatch):
+    owner = session(tmp_path, monkeypatch)
+    _fake_broker(monkeypatch, {'tid': 't', 'oid': 'o', 'upn': 'user@example.com'})
+    def refresh(rt):
+        raise AssertionError('refresh-token flow must not run')
+    monkeypatch.setattr(owner.client.oauth, '_refresh', refresh)
+    assert owner.client.load_token_record() is None
+    assert owner.refresh() is True
+    assert owner.token and owner.deadline > time.monotonic()
+    assert owner.client.load_token_record() is None
+
+
+def test_refresh_falls_back_when_the_broker_token_is_for_another_identity(tmp_path, monkeypatch):
+    owner = session(tmp_path, monkeypatch)
+    owner.client.save_refresh_token('old')
+    _fake_broker(monkeypatch, {'tid': 'other', 'oid': 'other', 'upn': 'user@example.com'})
+    monkeypatch.setattr(owner.client.oauth, '_refresh', lambda rt: {
+        'access_token': 'from-refresh', 'expires_in': 3600})
+    assert owner.refresh() is True
+    assert owner.token == 'from-refresh'
+
+
+def test_refresh_without_broker_or_refresh_token_fails(tmp_path, monkeypatch):
+    owner = session(tmp_path, monkeypatch)
+    assert owner.refresh() is False

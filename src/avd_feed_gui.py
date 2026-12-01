@@ -77,6 +77,7 @@ from gi.repository import WebKit  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from avd_feed_connect import config, display, http  # noqa: E402
 from avd_feed_connect.auth.oauth import _b64url  # noqa: E402
+from avd_feed_connect.auth import broker  # noqa: E402
 from avd_feed_connect.client import AvdClient  # noqa: E402
 from avd_feed_connect.gui.workspaces import select_backend as workspace_backend  # noqa: E402
 from avd_feed_connect.rdp.security import resolve_security  # noqa: E402
@@ -178,6 +179,7 @@ class AvdApp(Gtk.Application):
         self._settings = storage.load_settings()   # application-wide defaults and appearance
         self.view_mode = "all" if self._settings.get("_account_view") == "all" else "account"
         configure(self._settings.get("_language", "system"))
+        broker.set_preference(self._settings.get("_broker", "auto") != "off")
         self._signin_dlg = None      # the open sign-in window, if any
         self._pending_scheme = None  # (state, cb) awaiting an ms-appx-web redirect
         self._conn_scheme_waiters = []  # connection-time AAD prompts awaiting a scheme redirect
@@ -454,7 +456,7 @@ class AvdApp(Gtk.Application):
         dialog.set_child(box)
         dialog.present()
 
-    def _add_account(self):
+    def _add_account(self, use_broker=True):
         if self._adding:
             return
         profile = {'id': uuid.uuid4().hex, 'tid': '', 'oid': '', 'upn': ''}
@@ -462,7 +464,7 @@ class AvdApp(Gtk.Application):
                                  profile_dir(self.registry.root, profile['id']))
         session.client.upn = ""
         self._adding = session
-        self._interactive_signin(session)
+        self._interactive_signin(session, use_broker)
 
     def _discard_add(self, session):
         if session is self._adding:
@@ -1076,19 +1078,54 @@ class AvdApp(Gtk.Application):
             return False
         return bool(self._settings.get("_browser_signin", False))
 
-    def _interactive_signin(self, session=None):
+    def _broker_signin(self, session):
+        """Add a new account through the Microsoft identity broker, without a
+        sign-in window. Only a new account: an existing one has just been tried
+        with the broker by AccountSession.refresh. Returns True when an attempt
+        was started; if the broker can't supply the account, the regular
+        sign-in follows. A broker account the app already has a profile for is
+        not offered again: the user is adding a different one."""
+        if session is None or session is not self._adding or not broker.enabled():
+            return False
+        known_profiles = list(self.registry.profiles)   # copied: the worker thread must not touch the registry
+
+        def work():
+            try:
+                tok = session.client.oauth.broker_token(known_profiles)
+            except Exception as error:
+                # Anything unexpected must still end in the regular sign-in:
+                # without a call to done() "Add account" would stay blocked.
+                broker.log(f"unexpected {type(error).__name__}, signing in the regular way: {error}")
+                tok = None
+            GLib.idle_add(done, tok)
+
+        def done(tok):
+            if session is not self._adding or session.removed:
+                return GLib.SOURCE_REMOVE
+            if tok:
+                self._finish_signin(session, tok)
+            else:
+                self._interactive_signin(session, use_broker=False)
+            return GLib.SOURCE_REMOVE
+
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def _interactive_signin(self, session=None, use_broker=True):
         # Device-code is kept as a hidden fallback (AVD_DEVICE_CODE=1) for the
         # rare tenant that allows it; many block it via Conditional Access, so
         # the browser auth-code flow is the default "sign in with a browser".
         if os.environ.get("AVD_DEVICE_CODE", "").strip().lower() in ("1", "true", "yes", "on"):
             self._devicecode_signin(session)
             return
+        if use_broker and self._broker_signin(session):
+            return
         if self._use_browser_signin():
-            self._browser_signin(session)
+            self._browser_signin(session, use_broker)
             return
         session = session or self.current
         if session is None:
-            self._add_account()
+            self._add_account(use_broker)
             return
         if session.removed:
             return
@@ -1238,9 +1275,10 @@ class AvdApp(Gtk.Application):
         every re-auth, and the toggle is reversible in Default settings."""
         self._settings["_browser_signin"] = True
         storage.save_settings(self._settings)
-        self._interactive_signin()
+        # The user asked for the browser explicitly, so never route through the broker.
+        self._interactive_signin(use_broker=False)
 
-    def _browser_signin(self, session=None):
+    def _browser_signin(self, session=None, use_broker=True):
         """System-browser auth-code + PKCE sign-in (issue #17). Opens the real
         browser so a smart card / certificate can be used, and captures the code
         on a loopback redirect. If the loopback can't bind or isn't a registered
@@ -1248,7 +1286,7 @@ class AvdApp(Gtk.Application):
         the OOB nativeclient flow, exactly like FreeRDP's 'Browse to:'."""
         session = session or self.current
         if session is None:
-            self._add_account()
+            self._add_account(use_broker)
             return
         if session.removed:
             return
@@ -2140,6 +2178,14 @@ class AvdApp(Gtk.Application):
         # keep this set for the child in case any bundled component initializes
         # WebKitGTK — the DMABUF/GBM path blanks on some GPUs. Harmless otherwise.
         env["WEBKIT_DISABLE_DMABUF_RENDERER"] = "1"
+        # FreeRDP (built with sso-mib) asks the Microsoft identity broker for its
+        # connection tokens first and falls back to the "Browse to:" prompt below
+        # when there is none; child_env adds FREERDP_SSO_MIB=0 when the user has
+        # turned the broker off. Whether a broker is installed is not checked
+        # here (that would block the launch); FreeRDP finds out on its own.
+        env = broker.child_env(env)
+        child._broker_note = ("off (FREERDP_SSO_MIB=0)" if env.get("FREERDP_SSO_MIB") == "0"
+                              else "on, FreeRDP asks it first if one is present")
         # Reduce tearing in the SDL3 client (vsync + double buffer). SDL hints,
         # ignored where unsupported, so always safe.
         env.setdefault("SDL_RENDER_VSYNC", "1")
@@ -2351,6 +2397,7 @@ class AvdApp(Gtk.Application):
         decision = getattr(child, "_security_decision", None)
         if decision:
             log.write(f"[AVD auth] mode={decision.mode}; reason={decision.reason}\n".encode())
+            log.write(f"[AVD auth] identity broker: {getattr(child, '_broker_note', 'unknown')}\n".encode())
             log.flush()
         try:
             while True:
@@ -3207,6 +3254,28 @@ class AvdApp(Gtk.Application):
                          "to enter in your browser."))
             dc_note.add_css_class("tile-sub")
             box.append(dc_note)
+
+            # Microsoft identity broker (Intune-managed devices): signs in without
+            # a sign-in window when the device has a signed-in work account.
+            # App-wide and applied immediately, like the options above.
+            broker_dd = create(Gtk.DropDown, model=strings([tr(label) for label in storage.BROKER_LABELS]))
+            current_broker = self._settings.get("_broker", "auto")
+            broker_dd.set_selected(storage.BROKER_VALUES.index(current_broker)
+                                   if current_broker in storage.BROKER_VALUES else 0)
+            box.append(self._form_row(tr("System identity broker"), broker_dd))
+            broker_note = create(Gtk.Label, xalign=0, wrap=True,
+                label=tr("Signs in with the Microsoft identity broker on managed Linux "
+                         "devices, without a sign-in window. Applies to your next sign-in "
+                         "and connection."))
+            broker_note.add_css_class("tile-sub")
+            box.append(broker_note)
+
+            def change_broker(dropdown, *_args):
+                value = storage.BROKER_VALUES[dropdown.get_selected()]
+                self._settings["_broker"] = value
+                storage.save_settings(self._settings)
+                broker.set_preference(value != "off")
+            broker_dd.connect("notify::selected", change_broker)
 
         extra_entry = Gtk.Entry()
         bind(extra_entry, 'text', cur.get("extra_args", ""))
