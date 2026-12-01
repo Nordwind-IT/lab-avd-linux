@@ -4,6 +4,7 @@ import base64
 import json
 
 from avd_feed_connect import http
+from avd_feed_connect.auth import broker
 from avd_feed_connect.auth.oauth import OAuthClient, _b64url
 
 
@@ -74,3 +75,106 @@ def test_refresh_failure_records_reason(monkeypatch):
     assert c._refresh("dead-rt") is None
     assert "invalid_grant" in c.last_refresh_error
     assert "AADSTS70043" in c.last_refresh_error
+
+
+# -- identity broker ----------------------------------------------------------
+
+def _use_broker(monkeypatch, claims=None, error=None, accounts=None):
+    """Point the broker's default transport at a fake; returns the call log."""
+    calls = []
+    claims = claims or {"tid": "t", "oid": "o", "upn": "sam@contoso.com"}
+    accounts = [{"username": "sam@contoso.com", "homeAccountId": "o.t"}] if accounts is None else accounts
+
+    def call(method, request):
+        calls.append(method)
+        if method == "getAccounts":
+            return {"accounts": accounts}
+        if error:
+            return {"brokerTokenResponse": {"error": error}}
+        return {"brokerTokenResponse": {"accessToken": _id_token(claims)}}
+
+    monkeypatch.setenv("AVD_BROKER", "1")
+    monkeypatch.setattr(broker, "_broker_is_present", lambda: True)
+    monkeypatch.setattr(broker, "_call_broker", call)
+    return calls
+
+
+def _no_network(monkeypatch):
+    def post(url, data):
+        raise AssertionError("refresh-token flow must not run")
+    monkeypatch.setattr(http, "post", post)
+
+
+def test_get_token_uses_the_broker_instead_of_the_refresh_token(monkeypatch):
+    store = _FakeStore({"refresh_token": "old-rt"})
+    c = OAuthClient(store)
+    c.upn = "sam@contoso.com"
+    _use_broker(monkeypatch)
+    _no_network(monkeypatch)
+    assert c.get_token(verbose=False)   # an access token, no HTTP call
+    assert store.saved is None          # the broker keeps its own refresh tokens
+
+
+def test_get_token_learns_the_upn_from_the_broker_token(monkeypatch):
+    c = OAuthClient(_FakeStore())
+    c.upn = ""
+    _use_broker(monkeypatch)
+    _no_network(monkeypatch)
+    c.get_token(verbose=False)
+    assert c.upn == "sam@contoso.com"
+
+
+def test_broker_error_falls_back_to_the_refresh_token(monkeypatch):
+    store = _FakeStore({"refresh_token": "old-rt"})
+    c = OAuthClient(store)
+    c.upn = "sam@contoso.com"
+    _use_broker(monkeypatch, error={"context": "no token", "status": 3})
+    monkeypatch.setattr(http, "post", lambda url, data: (200, {
+        "access_token": "AT", "expires_in": 3600, "refresh_token": "new-rt"}))
+    assert c.get_token(verbose=False) == "AT"
+    assert store.saved == "new-rt"
+
+
+def test_broker_account_for_someone_else_is_not_used(monkeypatch):
+    store = _FakeStore({"refresh_token": "old-rt"})
+    c = OAuthClient(store)
+    c.upn = "sam@contoso.com"
+    c.account_identity = ("t", "o")
+    # same user name, but the token is for another identity
+    _use_broker(monkeypatch, claims={"tid": "t2", "oid": "o2", "upn": "sam@contoso.com"})
+    monkeypatch.setattr(http, "post", lambda url, data: (200, {
+        "access_token": "AT", "expires_in": 3600}))
+    assert c.broker_token() is None
+    assert c.get_token(verbose=False) == "AT"
+
+
+def test_no_broker_account_for_this_user_falls_back(monkeypatch):
+    c = OAuthClient(_FakeStore({"refresh_token": "old-rt"}))
+    c.upn = "pat@contoso.com"
+    calls = _use_broker(monkeypatch)
+    monkeypatch.setattr(http, "post", lambda url, data: (200, {
+        "access_token": "AT", "expires_in": 3600}))
+    assert c.get_token(verbose=False) == "AT"
+    assert calls == ["getAccounts"]
+
+
+def test_broker_opt_out_keeps_the_old_flow(monkeypatch):
+    c = OAuthClient(_FakeStore({"refresh_token": "old-rt"}))
+    c.upn = "sam@contoso.com"
+    calls = _use_broker(monkeypatch)
+    monkeypatch.setenv("AVD_BROKER", "0")
+    monkeypatch.setattr(http, "post", lambda url, data: (200, {
+        "access_token": "AT", "expires_in": 3600}))
+    assert c.get_token(verbose=False) == "AT"
+    assert calls == []
+
+
+def test_unavailable_broker_keeps_the_old_flow(monkeypatch):
+    c = OAuthClient(_FakeStore({"refresh_token": "old-rt"}))
+    c.upn = "sam@contoso.com"
+    calls = _use_broker(monkeypatch)
+    monkeypatch.setattr(broker, "_broker_is_present", lambda: False)
+    monkeypatch.setattr(http, "post", lambda url, data: (200, {
+        "access_token": "AT", "expires_in": 3600}))
+    assert c.get_token(verbose=False) == "AT"
+    assert calls == []
