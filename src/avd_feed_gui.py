@@ -77,6 +77,7 @@ from gi.repository import WebKit  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from avd_feed_connect import config, display, http  # noqa: E402
 from avd_feed_connect.auth.oauth import _b64url  # noqa: E402
+from avd_feed_connect.auth import broker  # noqa: E402
 from avd_feed_connect.client import AvdClient  # noqa: E402
 from avd_feed_connect.gui.workspaces import select_backend as workspace_backend  # noqa: E402
 from avd_feed_connect.rdp.security import resolve_security  # noqa: E402
@@ -1076,12 +1077,38 @@ class AvdApp(Gtk.Application):
             return False
         return bool(self._settings.get("_browser_signin", False))
 
-    def _interactive_signin(self, session=None):
+    def _broker_signin(self, session):
+        """Add a new account through the Microsoft identity broker, without a
+        sign-in window. Only a new account: an existing one has just been tried
+        with the broker by AccountSession.refresh. Returns True when an attempt
+        was started; if the broker can't supply the account, the regular
+        sign-in follows."""
+        if session is None or session is not self._adding or not broker.enabled():
+            return False
+
+        def work():
+            GLib.idle_add(done, session.client.oauth.broker_token())
+
+        def done(tok):
+            if session is not self._adding or session.removed:
+                return GLib.SOURCE_REMOVE
+            if tok:
+                self._finish_signin(session, tok)
+            else:
+                self._interactive_signin(session, use_broker=False)
+            return GLib.SOURCE_REMOVE
+
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def _interactive_signin(self, session=None, use_broker=True):
         # Device-code is kept as a hidden fallback (AVD_DEVICE_CODE=1) for the
         # rare tenant that allows it; many block it via Conditional Access, so
         # the browser auth-code flow is the default "sign in with a browser".
         if os.environ.get("AVD_DEVICE_CODE", "").strip().lower() in ("1", "true", "yes", "on"):
             self._devicecode_signin(session)
+            return
+        if use_broker and self._broker_signin(session):
             return
         if self._use_browser_signin():
             self._browser_signin(session)
