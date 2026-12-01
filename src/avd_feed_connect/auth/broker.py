@@ -203,10 +203,12 @@ class Broker:
     def acquire_feed_token(self, account):
         """Ask for the AVD feed token without any user interaction.
 
-        Returns ``{'access_token', 'id_token', 'expires_in'}``. The broker gives
-        no id_token here; the access token stands in for it because the app only
-        reads the tenant, object id and user name from it (it does not verify
-        it), and those claims are in the access token too."""
+        Returns ``{'access_token', 'id_token', 'expires_in'}``. The app reads the
+        tenant, object id and user name from the id_token. The broker's access
+        token cannot serve for that: broker 3.0.2 returns it encrypted (five
+        dot-separated parts), so only the separate ``idToken`` is readable. If a
+        broker sends no ``idToken`` the access token is passed along as before;
+        the caller then finds no identity in it and reports that."""
         # "organizations" is only our default for the browser sign-in; the
         # broker takes "common" for any work account.
         tenant = "common" if config.TENANT in ("organizations", "consumers") else config.TENANT
@@ -229,7 +231,11 @@ class Broker:
         token = result.get("accessToken") if isinstance(result, dict) else None
         if not isinstance(token, str) or not token:
             raise _error_from(response, "acquireTokenSilently")
-        return {"access_token": token, "id_token": token,
+        id_token = result.get("idToken")
+        if not isinstance(id_token, str) or not id_token:
+            log("the broker sent no idToken; using the access token for the account identity")
+            id_token = token
+        return {"access_token": token, "id_token": id_token,
                 "expires_in": _seconds_until_expiry(result, token)}
 
 

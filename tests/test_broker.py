@@ -182,3 +182,22 @@ def test_expiry_comes_from_the_token_then_the_broker_then_a_default():
     assert broker._seconds_until_expiry({}, "opaque") == broker.DEFAULT_EXPIRES_IN
     assert broker._seconds_until_expiry({"expiresOn": now - 5}, _jwt({"exp": now - 5})) == \
         broker.DEFAULT_EXPIRES_IN
+
+
+def test_identity_comes_from_the_brokers_id_token_when_the_access_token_is_encrypted():
+    # Broker 3.0.2 returns an encrypted access token (five parts, unreadable)
+    # next to a readable idToken; the app must take the identity from the latter.
+    id_token = _jwt({"upn": "sam@contoso.com", "tid": "tid-1", "oid": "oid-1"})
+    expires_on_ms = (int(time.time()) + 1800) * 1000
+
+    def call(method, request):
+        if method == "getAccounts":
+            return {"accounts": [ACCOUNT]}
+        return {"brokerTokenResponse": {"accessToken": "a.b.c.d.e", "idToken": id_token,
+                                        "expiresOn": expires_on_ms}}
+
+    token = broker.acquire_feed_token(
+        "sam@contoso.com", broker.Broker(call=call, is_present=lambda: True))
+    assert token["access_token"] == "a.b.c.d.e"
+    assert token["id_token"] == id_token
+    assert 1790 <= token["expires_in"] <= 1800
