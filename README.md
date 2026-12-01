@@ -120,7 +120,9 @@ On a Linux device managed with Intune, the **Microsoft identity broker**
 and the device's compliance. If it has your account, the app asks it for the
 feed token instead of opening a sign-in page, so a Conditional Access policy that
 requires a compliant device is met without a browser. Adding an account works the
-same way when the broker has exactly one account. The bundled FreeRDP is built
+same way when the broker has exactly one account and the app has no profile for
+it yet; otherwise (a second account, another tenant) the regular sign-in opens.
+**Sign in with a browser** never uses the broker. The bundled FreeRDP is built
 with [sso-mib](https://github.com/siemens/sso-mib), so the connection tokens (the
 gateway and the proof-of-possession token for the session host) also come from
 the broker and `Browse to:` never appears.
@@ -128,15 +130,26 @@ the broker and `Browse to:` never appears.
 It is used automatically and only when present: no broker, no matching account
 or any broker error simply falls back to the browser sign-in described above.
 The broker's account is matched by user name, and FreeRDP is told which account
-to use with `/u:`, so a second account on the device is not picked by mistake.
+to use with `/u:`, so a second account on the device is not picked by mistake;
+without a usable `/u:` FreeRDP uses the broker only if it holds exactly one
+account. While the broker supplies the token, the app's own stored refresh token
+is not used, renewed or deleted; it stays as the fallback for when the broker is
+unavailable.
 The Flatpak is allowed to talk to `com.microsoft.identity.broker1` on the
-session bus (nothing else changes in the sandbox). Look for `broker:` lines in
+session bus (nothing else changes in the sandbox). That permission lets the app
+ask the broker for tokens in general, not only for AVD. If you do not want that,
+remove it with `flatpak override --user --no-talk-name=com.microsoft.identity.broker1
+io.github.shakeelosmani.avd_feed_connect`; the cost is that broker sign-in no
+longer works and the regular browser sign-in is used. Look for `broker:` lines in
 the terminal output and a `[AVD auth] identity broker:` line at the top of each
 session log; neither ever contains a token.
 
 To turn it off, set **Default settings… → System identity broker** to **Off**,
 or run with `AVD_BROKER=0` (`AVD_BROKER=1` forces it on, overriding the setting).
-That also stops FreeRDP from asking the broker (`FREERDP_SSO_MIB=0`).
+Both the app and the command-line client read the saved setting. When the broker
+is off, the app starts FreeRDP with `FREERDP_SSO_MIB=0`, so FreeRDP does not ask
+the broker either; otherwise an `FREERDP_SSO_MIB` value you set yourself is left
+as it is.
 
 ## The bundled FreeRDP
 
