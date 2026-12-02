@@ -298,6 +298,11 @@ modules:
       - type: patch
         paths:
           - patches/freerdp-0005-sdl-webauthn-pin-and-touch-notice.patch
+      # SDL client: dialog size, font and colors follow the display scale
+      # (FREERDP_SDL_DIALOG_SCALE overrides it). Applies on top of 0005.
+      - type: patch
+        paths:
+          - patches/freerdp-0006-sdl-dialog-scaling.patch
 
   # ---- Teams call-optimization add-in (freerdp-teams-redir) --------------
   # Unofficial FreeRDP 3 DVC plugin: runs Teams call media on the LOCAL
