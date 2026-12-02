@@ -112,7 +112,7 @@ def test_switch_and_late_results_preserve_owner_and_process(app):
 def test_cancel_add_keeps_previous_selection(app, monkeypatch):
     a = add_saved(app, 'a', 'a@example.com')
     app._select_account(a.id)
-    monkeypatch.setattr(app, '_interactive_signin', lambda owner: None)
+    monkeypatch.setattr(app, '_interactive_signin', lambda owner, use_broker=True: None)
     app._add_account()
     pending = app._adding
     assert pending is not a
@@ -125,7 +125,7 @@ def test_cancel_add_keeps_previous_selection(app, monkeypatch):
 def test_duplicate_add_reuses_profile(app, monkeypatch):
     a = add_saved(app, 'a', 'a@example.com')
     app._select_account(a.id)
-    monkeypatch.setattr(app, '_interactive_signin', lambda owner: None)
+    monkeypatch.setattr(app, '_interactive_signin', lambda owner, use_broker=True: None)
     app._add_account()
     app._finish_signin(app._adding, response('a', 'a@example.com'))
     assert app.current is a
@@ -510,7 +510,7 @@ def test_unified_alias_workspace_groups_and_refresh_are_independent(app, monkeyp
     assert 'Sign in again to refresh' in text
     assert len(app._tiles) == 3
     calls = []
-    monkeypatch.setattr(app, '_interactive_signin', lambda owner: calls.append(owner.id))
+    monkeypatch.setattr(app, '_interactive_signin', lambda owner, use_broker=True: calls.append(owner.id))
     row = app._account_sections[b.id].get_first_child().get_next_sibling()
     # Activate the actual affected-account button, not the selected account.
     row.get_last_child().emit('clicked')
@@ -1180,3 +1180,10 @@ def test_gui_launch_tells_freerdp_when_the_broker_is_off(app, tmp_path, monkeypa
     logs = list(Path(owner.client.output_dir).glob('session_*.log'))
     assert len(logs) == 1
     assert expected in logs[0].read_text()
+
+
+def test_start_browser_signin_never_uses_the_broker(app, monkeypatch):
+    calls = []
+    monkeypatch.setattr(app, '_interactive_signin', lambda *args, **kwargs: calls.append((args, kwargs)))
+    app._start_browser_signin()
+    assert calls == [((), {'use_broker': False})]

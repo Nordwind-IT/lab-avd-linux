@@ -456,7 +456,7 @@ class AvdApp(Gtk.Application):
         dialog.set_child(box)
         dialog.present()
 
-    def _add_account(self):
+    def _add_account(self, use_broker=True):
         if self._adding:
             return
         profile = {'id': uuid.uuid4().hex, 'tid': '', 'oid': '', 'upn': ''}
@@ -464,7 +464,7 @@ class AvdApp(Gtk.Application):
                                  profile_dir(self.registry.root, profile['id']))
         session.client.upn = ""
         self._adding = session
-        self._interactive_signin(session)
+        self._interactive_signin(session, use_broker)
 
     def _discard_add(self, session):
         if session is self._adding:
@@ -1078,19 +1078,54 @@ class AvdApp(Gtk.Application):
             return False
         return bool(self._settings.get("_browser_signin", False))
 
-    def _interactive_signin(self, session=None):
+    def _broker_signin(self, session):
+        """Add a new account through the Microsoft identity broker, without a
+        sign-in window. Only a new account: an existing one has just been tried
+        with the broker by AccountSession.refresh. Returns True when an attempt
+        was started; if the broker can't supply the account, the regular
+        sign-in follows. A broker account the app already has a profile for is
+        not offered again: the user is adding a different one."""
+        if session is None or session is not self._adding or not broker.enabled():
+            return False
+        known_profiles = list(self.registry.profiles)   # copied: the worker thread must not touch the registry
+
+        def work():
+            try:
+                tok = session.client.oauth.broker_token(known_profiles)
+            except Exception as error:
+                # Anything unexpected must still end in the regular sign-in:
+                # without a call to done() "Add account" would stay blocked.
+                broker.log(f"unexpected {type(error).__name__}, signing in the regular way: {error}")
+                tok = None
+            GLib.idle_add(done, tok)
+
+        def done(tok):
+            if session is not self._adding or session.removed:
+                return GLib.SOURCE_REMOVE
+            if tok:
+                self._finish_signin(session, tok)
+            else:
+                self._interactive_signin(session, use_broker=False)
+            return GLib.SOURCE_REMOVE
+
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def _interactive_signin(self, session=None, use_broker=True):
         # Device-code is kept as a hidden fallback (AVD_DEVICE_CODE=1) for the
         # rare tenant that allows it; many block it via Conditional Access, so
         # the browser auth-code flow is the default "sign in with a browser".
         if os.environ.get("AVD_DEVICE_CODE", "").strip().lower() in ("1", "true", "yes", "on"):
             self._devicecode_signin(session)
             return
+        if use_broker and self._broker_signin(session):
+            return
         if self._use_browser_signin():
-            self._browser_signin(session)
+            self._browser_signin(session, use_broker)
             return
         session = session or self.current
         if session is None:
-            self._add_account()
+            self._add_account(use_broker)
             return
         if session.removed:
             return
@@ -1240,9 +1275,10 @@ class AvdApp(Gtk.Application):
         every re-auth, and the toggle is reversible in Default settings."""
         self._settings["_browser_signin"] = True
         storage.save_settings(self._settings)
-        self._interactive_signin()
+        # The user asked for the browser explicitly, so never route through the broker.
+        self._interactive_signin(use_broker=False)
 
-    def _browser_signin(self, session=None):
+    def _browser_signin(self, session=None, use_broker=True):
         """System-browser auth-code + PKCE sign-in (issue #17). Opens the real
         browser so a smart card / certificate can be used, and captures the code
         on a loopback redirect. If the loopback can't bind or isn't a registered
@@ -1250,7 +1286,7 @@ class AvdApp(Gtk.Application):
         the OOB nativeclient flow, exactly like FreeRDP's 'Browse to:'."""
         session = session or self.current
         if session is None:
-            self._add_account()
+            self._add_account(use_broker)
             return
         if session.removed:
             return
