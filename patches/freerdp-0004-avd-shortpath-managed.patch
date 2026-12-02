@@ -1,4 +1,4 @@
-From c4124844ee7c20aca15664cc2daf6bdf2042752c Mon Sep 17 00:00:00 2001
+From 2f0ba3dc0b7119998562d7ebc7de00d755c13201 Mon Sep 17 00:00:00 2001
 From: Eike B <147156563+eiblei@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 09:02:27 +0100
 Subject: [PATCH] core: try RDP Shortpath for managed networks behind the ARM
@@ -18,35 +18,35 @@ old behaviour.
 
 Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
 ---
- libfreerdp/core/multitransport.c | 267 +++++++++++++++++++++++++++++++
+ libfreerdp/core/multitransport.c | 284 +++++++++++++++++++++++++++++++
  libfreerdp/core/rdpemt.c         |  21 ++-
  libfreerdp/core/rdpemt.h         |  12 ++
  libfreerdp/core/rdpudp.c         |  23 ++-
  libfreerdp/core/rdpudp.h         |   6 +
- 5 files changed, 326 insertions(+), 3 deletions(-)
+ 5 files changed, 343 insertions(+), 3 deletions(-)
 
 diff --git a/libfreerdp/core/multitransport.c b/libfreerdp/core/multitransport.c
-index c898746..23824a4 100644
+index c898746..f627e14 100644
 --- a/libfreerdp/core/multitransport.c
 +++ b/libfreerdp/core/multitransport.c
-@@ -19,6 +19,9 @@
+@@ -19,6 +19,10 @@
  
  #include <winpr/assert.h>
  #include <winpr/collections.h>
 +#include <winpr/environment.h>
 +#include <winpr/rpc.h>
++#include <winpr/string.h>
 +#include <winpr/sysinfo.h>
  #include <winpr/synch.h>
  #include <winpr/winsock.h>
  #include <freerdp/config.h>
-@@ -55,6 +58,21 @@ typedef struct
+@@ -55,6 +59,20 @@ typedef struct
  	size_t length;
  } mt_event;
  
 +/* RDP Shortpath for managed networks: the session host listens for reliable UDP on this port. */
 +#define SHORTPATH_PORT 3390
 +#define SHORTPATH_MAX_CANDIDATES 8
-+#define SHORTPATH_SOURCE "ARM azureInstanceNetworkMetadata"
 +/* Per candidate, from the first SYN until the server accepts the tunnel, and for all together. */
 +#define SHORTPATH_CANDIDATE_TIMEOUT_MS 3000
 +#define SHORTPATH_TOTAL_BUDGET_MS 10000
@@ -79,16 +79,7 @@ index c898746..23824a4 100644
  };
  
  enum
-@@ -124,6 +153,8 @@ state_run_t multitransport_recv_request(rdpMultitransport* multi, wStream* s)
- 	Stream_Read_UINT16(s, reserved);       /* reserved (2 bytes) */
- 	cookie = Stream_ConstPointer(s);
- 	Stream_Seek(s, RDPUDP_COOKIE_LEN); /* securityCookie (16 bytes) */
-+	WLog_DBG(TAG, "request %" PRIu32 " carries %" PRIuz " payload bytes, content ignored",
-+	         requestId, Stream_GetRemainingLength(s));
- 	if (reserved != 0)
- 	{
- 		/*
-@@ -371,6 +402,225 @@ static BOOL multitransport_resolve_server(const rdpSettings* settings,
+@@ -371,6 +400,244 @@ static BOOL multitransport_resolve_server(const rdpSettings* settings,
  	return rc;
  }
  
@@ -227,8 +218,8 @@ index c898746..23824a4 100644
 +		const UINT32 timeout =
 +		    MIN((UINT32)SHORTPATH_CANDIDATE_TIMEOUT_MS, (UINT32)(SHORTPATH_TOTAL_BUDGET_MS - elapsed));
 +		const shortpath_candidate* candidate = &multi->candidates[multi->candidateNext++];
-+		WLog_INFO(TAG, "shortpath: trying %s:%d (source: %s) for request %" PRIu32, candidate->name,
-+		          SHORTPATH_PORT, SHORTPATH_SOURCE, multi->shortpathReqId);
++		WLog_INFO(TAG, "shortpath: trying %s:%d for request %" PRIu32, candidate->name,
++		          SHORTPATH_PORT, multi->shortpathReqId);
 +
 +		rdpEmt* emt = rdpemt_new(WLog_Get(TAG), multi->shortpathReqId, multi->shortpathCookie,
 +		                         freerdp_settings_get_string(rdp->settings, FreeRDP_ServerHostname),
@@ -273,9 +264,28 @@ index c898746..23824a4 100644
 +	if (!freerdp_settings_get_bool(settings, FreeRDP_GatewayArmTransport))
 +		return FALSE;
 +
-+	char env[8] = WINPR_C_ARRAY_INIT;
++	char env[16] = WINPR_C_ARRAY_INIT;
 +	const DWORD length = GetEnvironmentVariableA("FREERDP_SHORTPATH", env, sizeof(env));
-+	return !((length == 1) && (env[0] == '0'));
++	/* A value that does not fit the buffer (length >= size) is not one of the switch words */
++	if ((length == 0) || (length >= sizeof(env)))
++		return TRUE;
++
++	/* kill switch: 0, off, false, no (case-insensitive, surrounding whitespace ignored) */
++	const char* val = env;
++	while ((*val == ' ') || (*val == '\t') || (*val == '\r') || (*val == '\n'))
++		val++;
++	size_t len = strlen(val);
++	while ((len > 0) && ((val[len - 1] == ' ') || (val[len - 1] == '\t') ||
++	                     (val[len - 1] == '\r') || (val[len - 1] == '\n')))
++		len--;
++
++	static const char* const disabled[] = { "0", "off", "false", "no" };
++	for (size_t x = 0; x < ARRAYSIZE(disabled); x++)
++	{
++		if ((len == strlen(disabled[x])) && (_strnicmp(val, disabled[x], len) == 0))
++			return FALSE;
++	}
++	return TRUE;
 +}
 +
 +/* Answers the request like the code without shortpath when no candidate can be started. Later
@@ -314,7 +324,7 @@ index c898746..23824a4 100644
  WINPR_ATTR_NODISCARD
  static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT32 reqId,
                                                   UINT16 reqProto, const BYTE* cookie)
-@@ -432,6 +682,8 @@ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT3
+@@ -432,6 +699,8 @@ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT3
  	const TRANSPORT_LAYER layer = transport_get_layer(rdp->transport);
  	if ((layer == TRANSPORT_LAYER_TSG) || (layer == TRANSPORT_LAYER_TSG_TLS))
  	{
@@ -323,7 +333,7 @@ index c898746..23824a4 100644
  		WLog_INFO(TAG, "declining UDP, the main connection goes through a gateway");
  		return multitransport_decline(multi, reqId);
  	}
-@@ -562,6 +814,13 @@ static BOOL multitransport_handle_event(rdpMultitransport* multi, mt_event* ev)
+@@ -562,6 +831,13 @@ static BOOL multitransport_handle_event(rdpMultitransport* multi, mt_event* ev)
  
  			/* [MS-RDPBCGR] 2.2.15.2: S_OK only goes to a server that does Soft-Sync. Without
  			 * it, success is not reported at all. */
@@ -337,7 +347,7 @@ index c898746..23824a4 100644
  			if (multitransport_soft_sync(multi))
  			{
  				if (!multitransport_client_send_response(multi, reqId, S_OK))
-@@ -604,6 +863,13 @@ static BOOL multitransport_handle_event(rdpMultitransport* multi, mt_event* ev)
+@@ -604,6 +880,13 @@ static BOOL multitransport_handle_event(rdpMultitransport* multi, mt_event* ev)
  				                              FREERDP_ERROR_CONNECT_TRANSPORT_FAILED);
  				return FALSE;
  			}
@@ -351,7 +361,7 @@ index c898746..23824a4 100644
  			if (!responseSent)
  			{
  				if (!multitransport_client_send_response(multi, reqId, E_ABORT))
-@@ -716,6 +982,7 @@ void multitransport_reset(rdpMultitransport* multi)
+@@ -716,6 +999,7 @@ void multitransport_reset(rdpMultitransport* multi)
  	multi->reliableResponseSent = FALSE;
  	LeaveCriticalSection(&multi->lock);
  	multi->endedConnection = FALSE;
