@@ -1157,3 +1157,26 @@ def test_overlay_close_button_cancels_pending_attempt(app):
     button.emit('clicked');drain()
     assert attempt.cancelled.is_set()
     assert not app._connect_overlay.get_visible()
+
+
+@pytest.mark.parametrize('setting, expected', [('0', 'sso_mib=0'), ('1', 'sso_mib=unset')])
+def test_gui_launch_tells_freerdp_when_the_broker_is_off(app, tmp_path, monkeypatch, setting, expected):
+    from pathlib import Path
+    owner = add_saved(app, 'broker-test', 'test@example.test')
+    app._select_account(owner.id)
+    res = owner.resources[0]; child = app._child_for(res['id'], owner)
+    Path(owner.client.output_dir).mkdir(parents=True, exist_ok=True)
+    path = tmp_path / 'desktop.rdp'; path.write_text('enablerdsaadauth:i:0\n')
+    fake = tmp_path / 'client'
+    fake.write_text('#!/usr/bin/python3\nimport os\n'
+                    'print("sso_mib=" + os.environ.get("FREERDP_SSO_MIB", "unset"), flush=True)\n')
+    fake.chmod(0o755)
+    monkeypatch.setattr(gui.config, 'SDL', str(fake))
+    monkeypatch.setattr(app, '_ensure_token', lambda session: True)
+    monkeypatch.setattr(owner.client, 'download_rdp', lambda *args: str(path))
+    monkeypatch.delenv('FREERDP_SSO_MIB', raising=False)
+    monkeypatch.setenv('AVD_BROKER', setting)
+    app._launch(child, res, False, owner)
+    logs = list(Path(owner.client.output_dir).glob('session_*.log'))
+    assert len(logs) == 1
+    assert expected in logs[0].read_text()

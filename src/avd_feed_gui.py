@@ -77,6 +77,7 @@ from gi.repository import WebKit  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from avd_feed_connect import config, display, http  # noqa: E402
 from avd_feed_connect.auth.oauth import _b64url  # noqa: E402
+from avd_feed_connect.auth import broker  # noqa: E402
 from avd_feed_connect.client import AvdClient  # noqa: E402
 from avd_feed_connect.gui.workspaces import select_backend as workspace_backend  # noqa: E402
 from avd_feed_connect.rdp.security import resolve_security  # noqa: E402
@@ -178,6 +179,7 @@ class AvdApp(Gtk.Application):
         self._settings = storage.load_settings()   # application-wide defaults and appearance
         self.view_mode = "all" if self._settings.get("_account_view") == "all" else "account"
         configure(self._settings.get("_language", "system"))
+        broker.set_preference(self._settings.get("_broker", "auto") != "off")
         self._signin_dlg = None      # the open sign-in window, if any
         self._pending_scheme = None  # (state, cb) awaiting an ms-appx-web redirect
         self._conn_scheme_waiters = []  # connection-time AAD prompts awaiting a scheme redirect
@@ -2140,6 +2142,14 @@ class AvdApp(Gtk.Application):
         # keep this set for the child in case any bundled component initializes
         # WebKitGTK — the DMABUF/GBM path blanks on some GPUs. Harmless otherwise.
         env["WEBKIT_DISABLE_DMABUF_RENDERER"] = "1"
+        # FreeRDP (built with sso-mib) asks the Microsoft identity broker for its
+        # connection tokens first and falls back to the "Browse to:" prompt below
+        # when there is none; child_env adds FREERDP_SSO_MIB=0 when the user has
+        # turned the broker off. Whether a broker is installed is not checked
+        # here (that would block the launch); FreeRDP finds out on its own.
+        env = broker.child_env(env)
+        child._broker_note = ("off (FREERDP_SSO_MIB=0)" if env.get("FREERDP_SSO_MIB") == "0"
+                              else "on, FreeRDP asks it first if one is present")
         # Reduce tearing in the SDL3 client (vsync + double buffer). SDL hints,
         # ignored where unsupported, so always safe.
         env.setdefault("SDL_RENDER_VSYNC", "1")
@@ -2351,6 +2361,7 @@ class AvdApp(Gtk.Application):
         decision = getattr(child, "_security_decision", None)
         if decision:
             log.write(f"[AVD auth] mode={decision.mode}; reason={decision.reason}\n".encode())
+            log.write(f"[AVD auth] identity broker: {getattr(child, '_broker_note', 'unknown')}\n".encode())
             log.flush()
         try:
             while True:
@@ -3207,6 +3218,28 @@ class AvdApp(Gtk.Application):
                          "to enter in your browser."))
             dc_note.add_css_class("tile-sub")
             box.append(dc_note)
+
+            # Microsoft identity broker (Intune-managed devices): signs in without
+            # a sign-in window when the device has a signed-in work account.
+            # App-wide and applied immediately, like the options above.
+            broker_dd = create(Gtk.DropDown, model=strings([tr(label) for label in storage.BROKER_LABELS]))
+            current_broker = self._settings.get("_broker", "auto")
+            broker_dd.set_selected(storage.BROKER_VALUES.index(current_broker)
+                                   if current_broker in storage.BROKER_VALUES else 0)
+            box.append(self._form_row(tr("System identity broker"), broker_dd))
+            broker_note = create(Gtk.Label, xalign=0, wrap=True,
+                label=tr("Signs in with the Microsoft identity broker on managed Linux "
+                         "devices, without a sign-in window. Applies to your next sign-in "
+                         "and connection."))
+            broker_note.add_css_class("tile-sub")
+            box.append(broker_note)
+
+            def change_broker(dropdown, *_args):
+                value = storage.BROKER_VALUES[dropdown.get_selected()]
+                self._settings["_broker"] = value
+                storage.save_settings(self._settings)
+                broker.set_preference(value != "off")
+            broker_dd.connect("notify::selected", change_broker)
 
         extra_entry = Gtk.Entry()
         bind(extra_entry, 'text', cur.get("extra_args", ""))

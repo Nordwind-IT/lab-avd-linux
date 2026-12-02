@@ -16,6 +16,8 @@ import sys
 
 from . import config
 from .accounts import ProfileRegistry, profile_dir
+from .auth import broker
+from .gui import storage
 import shutil
 from .feed import print_list
 
@@ -31,6 +33,8 @@ def _pick(resources, idx_arg):
 
 
 def main():
+    # Honour the "System identity broker" setting saved by the GUI (AVD_BROKER still wins).
+    broker.set_preference(storage.load_settings().get("_broker", "auto") != "off")
     args = sys.argv[1:]
     dev = "devicecode" in args
     args = [a for a in args if a != "devicecode"]

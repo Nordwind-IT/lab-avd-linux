@@ -412,3 +412,46 @@ def test_rdp_property_reads_value_and_missing(tmp_path):
     assert rdp_property(str(p), "USE MULTIMON") == "1"      # case-insensitive
     assert rdp_property(str(p), "missing") is None
     assert rdp_property(str(tmp_path / "nope.rdp"), "full address") is None
+
+
+def test_cli_launcher_tells_freerdp_when_the_broker_is_off(tmp_path, monkeypatch):
+    from avd_feed_connect import config
+    from avd_feed_connect.rdp.launcher import RdpLauncher
+
+    output = tmp_path / 'feed'
+    output.mkdir()
+    monkeypatch.setattr(config, 'OUT', str(output))
+    client = tmp_path / 'fake-freerdp'
+    client.write_text('#!/usr/bin/python3\n'
+                      'import os\n'
+                      'print("sso_mib=" + os.environ.get("FREERDP_SSO_MIB", "unset"), flush=True)\n')
+    client.chmod(0o755)
+    rdp = tmp_path / 'desktop.rdp'
+    rdp.write_text('full address:s:host\n')
+    monkeypatch.delenv('FREERDP_SSO_MIB', raising=False)
+
+    monkeypatch.setenv('AVD_BROKER', '0')
+    assert RdpLauncher(sdl=str(client), sdl_libs='').launch(str(rdp)) == 0
+    monkeypatch.setenv('AVD_BROKER', '1')
+    assert RdpLauncher(sdl=str(client), sdl_libs='').launch(str(rdp)) == 0
+
+    texts = [p.read_text() for p in sorted(output.glob('feed_*.log'))]
+    assert sorted(texts) == ['sso_mib=0\n', 'sso_mib=unset\n']
+
+
+def test_cli_loads_the_broker_setting_saved_by_the_gui(tmp_path, monkeypatch):
+    import sys
+    from avd_feed_connect import cli
+    from avd_feed_connect.auth import broker
+    from avd_feed_connect.gui import storage
+
+    monkeypatch.delenv('AVD_BROKER', raising=False)
+    monkeypatch.setattr(broker, '_saved_preference', True)
+    monkeypatch.setattr(storage, 'SETTINGS_FILE', str(tmp_path / 'settings.json'))
+    storage.save_settings({'_broker': 'off'})
+    monkeypatch.setattr(sys, 'argv', ['avd-feed', 'logout'])
+    monkeypatch.setattr(cli, 'ProfileRegistry', lambda: type('R', (), {
+        'client': lambda self: type('C', (), {'clear_token_cache': lambda self: None})(),
+        'selected_id': None})())
+    cli.main()
+    assert not broker.enabled()

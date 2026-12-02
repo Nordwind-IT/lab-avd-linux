@@ -35,6 +35,12 @@ CERT_LABELS = ["Automatic (verify)", "Verify", "Don't verify (if you can't conne
 CERT_VALUES = ["auto", "verify", "ignore"]
 SEC_LABELS = ["Automatic (use feed or remembered mode)", "Microsoft Entra ID", "NLA (username and password)"]
 SEC_VALUES = ["auto", "aad", "nla"]
+
+# Microsoft identity broker (Intune-managed devices): "auto" uses it when present
+# and falls back to the regular sign-in; "off" never asks it. Application-wide,
+# stored as "_broker"; the AVD_BROKER environment variable overrides it.
+BROKER_LABELS = ["Automatic", "Off"]
+BROKER_VALUES = ["auto", "off"]
 # How a RemoteApp (published single app) tile opens. "auto" leaves the feed's
 # RemoteApp behaviour (the app in its own RAIL window); "desktop" opens the
 # host's full desktop instead so the app can be launched from inside it — the
