@@ -53,6 +53,10 @@ finish-args:
   - --talk-name=org.kde.StatusNotifierWatcher   # tray icon
   - --talk-name=org.freedesktop.Notifications
   - --talk-name=org.freedesktop.secrets         # login keyring (libsecret) for the refresh token
+  # Microsoft identity broker (microsoft-identity-broker, Intune-managed devices):
+  # sign-in for the feed (the app) and for the connection (FreeRDP via sso-mib).
+  # Harmless without a broker: the browser sign-in is used then.
+  - --talk-name=com.microsoft.identity.broker1
   - --env=LD_LIBRARY_PATH=/app/lib
 
 # NOTE on ffmpeg: FreeRDP is built WITH_FFMPEG against the GNOME runtime's own
@@ -209,6 +213,32 @@ modules:
         tag: uriparser-1.0.2
         commit: 9b2bed92f5deecf740819f9bf27724bee2fe9c12
 
+  # sso-mib — client library for the Microsoft identity broker (the D-Bus service
+  # on Intune-managed devices), required by FreeRDP's -DWITH_SSO_MIB=ON. Why it is
+  # bundled: on a tenant that requires a compliant device, only the broker can
+  # hand FreeRDP the gateway and the proof-of-possession session-host token without
+  # a browser. Without it, or on a machine with no broker, FreeRDP prints its
+  # "Browse to:" prompt and the app's browser sign-in answers it, as before.
+  # v0.11.0 is the newest release; its public API still has every call FreeRDP
+  # 3.33.1 makes (checked by reading the headers, not yet run against a broker).
+  # Needs only glib/gio, json-glib and libuuid from the runtime; the tools and
+  # tests (libjwt, libsasl2) are not built.
+  - name: sso-mib
+    buildsystem: meson
+    config-opts:
+      - -Ddefault_library=shared
+      - -Dtools=false
+      - -Dtests=false
+      - -Dexamples=false
+      - -Ddocumentation=false
+      - -Dlibjwt=disabled
+      - -Dlibsasl2=disabled
+    sources:
+      - type: git
+        url: https://github.com/siemens/sso-mib.git
+        tag: v0.11.0
+        commit: c425e481799a3eaf4740d722499f3bb93995b694
+
   # ---- the FreeRDP SDL3 client, our -cam tree with the pulse fixes -------
   - name: freerdp
     buildsystem: cmake-ninja
@@ -222,6 +252,9 @@ modules:
       - -DWITH_SAMPLE=OFF
       - -DWITH_AAD=ON            # connection-time AAD token acquisition
       - -DWITH_URIPARSER=ON      # gateway URL validation (see the uriparser module)
+      # Sign in through the Microsoft identity broker when one is present, so
+      # /sec:aad needs no browser; there is no extra switch, FreeRDP tries it first.
+      - -DWITH_SSO_MIB=ON
       # No FreeRDP-side WebView: WITH_WEBVIEW=OFF makes /sec:aad print
       # "Browse to: <url>" and read the redirect URL from stdin. The app drives
       # that over a PTY and resolves the URL in its own hidden webview (sharing
@@ -282,6 +315,13 @@ modules:
       - type: patch
         paths:
           - patches/freerdp-0002-multimon-anchor-topleft-primary.patch
+      # sso-mib: ask the broker for the account given with /u: (FreeRDP takes
+      # the broker's first account otherwise), fall back to the browser prompt
+      # instead of failing when the broker client cannot be created, and let
+      # FREERDP_SSO_MIB=0 switch the broker off (the app's opt-out).
+      - type: patch
+        paths:
+          - patches/freerdp-0003-sso-mib-account-hint-and-opt-out.patch
 
   # ---- Teams call-optimization add-in (freerdp-teams-redir) --------------
   # Unofficial FreeRDP 3 DVC plugin: runs Teams call media on the LOCAL
