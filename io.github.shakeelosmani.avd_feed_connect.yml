@@ -325,21 +325,24 @@ modules:
           - patches/freerdp-0002-multimon-anchor-topleft-primary.patch
       # Experimental RDP Shortpath for managed networks: behind the ARM (AVD)
       # gateway, try the reliable UDP tunnel straight to the session host's
-      # private address on port 3390 instead of declining it; falls back to
-      # TCP when that fails. Logs every step as "shortpath:" at INFO.
-      # FREERDP_SHORTPATH=0 turns it off, FREERDP_SHORTPATH_TARGET=ip[:port]
-      # (comma separated) overrides the addresses for testing.
+      # private address (from the ARM network metadata) on port 3390 instead of
+      # declining it; falls back to TCP when that fails. Logs one "shortpath:"
+      # line per attempt and outcome at INFO. FREERDP_SHORTPATH=0 turns it off.
       - type: patch
         paths:
           - patches/freerdp-0004-avd-shortpath-managed.patch
       # SDL client: WebAuthn (security key) dialogs. The PIN prompt gets a clear
       # title, the keyboard focus and a caret; the "touch your key" notice is a
       # non-blocking window that closes when the touch wait ends (was a blocking
-      # SDL message box); dialog size and font follow the display scale
-      # (FREERDP_SDL_DIALOG_SCALE overrides it). Logs "webauthn-ui:" at INFO.
+      # SDL message box). Logs "webauthn-ui:" at INFO.
       - type: patch
         paths:
-          - patches/freerdp-0005-sdl-webauthn-dialogs.patch
+          - patches/freerdp-0005-sdl-webauthn-pin-and-touch-notice.patch
+      # SDL client: dialog size, font and colors follow the display scale
+      # (FREERDP_SDL_DIALOG_SCALE overrides it). Applies on top of 0005.
+      - type: patch
+        paths:
+          - patches/freerdp-0006-sdl-dialog-scaling.patch
       # sso-mib: ask the broker for the account given with /u: (FreeRDP takes
       # the broker's first account otherwise), fall back to the browser prompt
       # instead of failing when the broker client cannot be created, and let
