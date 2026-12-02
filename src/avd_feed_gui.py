@@ -2247,8 +2247,8 @@ class AvdApp(Gtk.Application):
             or self._eff("remoteapp", res, session) == "desktop"
         if force_desktop and rdp_is_remoteapp(path):
             set_rdp_desktop_mode(path)
-        # Remote scale follows the client's display scale (HiDPI → 200%, standard/
-        # ultrawide → 100%); AVD_SCALE overrides. Multi-monitor and any other flag
+        # Remote scale follows the client's display scale (HiDPI → 200%, fractional
+        # → 125%/150%, standard → 100%); AVD_SCALE overrides. Multi-monitor and any other flag
         # are opt-in via AVD_EXTRA_ARGS (e.g. "/multimon /gfx"), until a settings UI.
         # --- display config: env var > per-resource/default setting > auto ---
         extra = shlex.join(security.options)
@@ -2262,8 +2262,11 @@ class AvdApp(Gtk.Application):
         # needs "AzureAD" can override with /d: in Advanced flags).
         if nla and "/d:" not in extra:
             argv.append("/d:")
+        # Auto: prefer the scale the desktop gives X11 programs (handles 125%,
+        # 150% ...); GTK's whole-number factor is only the fallback.
+        auto_scale = display.x11_scale_percent() or 100 * max(1, self._scale)
         scale = os.environ.get("AVD_SCALE") or self._eff("scale", res, session) \
-            or str(100 * max(1, self._scale))
+            or str(auto_scale)
         # Pin the host cert on first use by default; only turn the check off if
         # the user opted out (e.g. a pooled host pool whose certs rotate). Env
         # override: AVD_CERT=ignore / verify.

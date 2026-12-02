@@ -38,3 +38,35 @@ def test_staggered_without_corner_monitor_wedges():
     mons = [("left", True, 0, 0, 1920, 1080),
             ("right", False, 1920, -200, 1920, 1080)]
     assert display.multimon_will_wedge(mons) is True
+
+
+# --- remote display scale from Xft.dpi ---
+def test_scale_percent_follows_dpi_in_windows_steps():
+    assert display.scale_percent_from_dpi(96) == 100
+    assert display.scale_percent_from_dpi("120") == 125   # KDE Plasma at 125%
+    assert display.scale_percent_from_dpi(144) == 150
+    assert display.scale_percent_from_dpi(192) == 200
+    assert display.scale_percent_from_dpi(130) == 125     # snaps to the nearest step
+
+
+def test_scale_percent_stays_in_rdp_range():
+    assert display.scale_percent_from_dpi(72) == 100
+    assert display.scale_percent_from_dpi(800) == 500
+
+
+def test_scale_percent_rejects_unusable_values():
+    for bad in (None, "", "abc", 0, -96, 5000):
+        assert display.scale_percent_from_dpi(bad) is None
+
+
+def test_parse_xft_dpi_reads_the_resource_database():
+    text = "Xcursor.size:\t30\nXft.dpi:\t120\nXft.antialias:\t1\n"
+    assert display.parse_xft_dpi(text) == "120"
+    assert display.parse_xft_dpi("Xcursor.size:\t30\n") is None
+    assert display.parse_xft_dpi("") is None
+    assert display.parse_xft_dpi(None) is None
+
+
+def test_x11_scale_percent_without_display_is_none(monkeypatch):
+    monkeypatch.delenv("DISPLAY", raising=False)
+    assert display.x11_scale_percent() is None
