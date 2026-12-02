@@ -354,6 +354,8 @@ modules:
       # Entra for the session host token of the "Windows Cloud Login" app (as
       # Microsoft's clients do) instead of "Microsoft Remote Desktop". Unset =
       # unchanged. Logs "aad-rds:" at INFO. Applies on top of the others.
+      # Only "wcl" is verified. Known limitation of the 3.33.1 base: the host name
+      # in the scope and in the assertion is not escaped (upstream fixed it in 3.34).
       - type: patch
         paths:
           - patches/freerdp-0007-aad-rds-resource-experiment.patch
