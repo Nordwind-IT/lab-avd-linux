@@ -22,6 +22,7 @@ import webbrowser
 
 from ..i18n import _ as tr
 from .. import config, http
+from . import broker
 from .tokens import TokenStore
 
 
@@ -168,9 +169,37 @@ class OAuthClient:
         if (claims['tid'], claims['oid']) != self.account_identity:
             raise ValueError(tr("Please sign in with the selected work account."))
 
+    def broker_token(self, known_profiles=None):
+        """The feed token from the Microsoft identity broker, or ``None`` to
+        sign in the regular way. The broker account is chosen by ``self.upn``
+        (any single account while that is still unknown, unless it already has
+        one of ``known_profiles``). The returned dict has the shape of a token
+        response, minus a refresh token: the broker keeps those itself."""
+        tok = broker.acquire_feed_token(self.upn or None, known_profiles=known_profiles)
+        if tok is None:
+            return None
+        # Never trust the user-name match alone: the token must name the same
+        # tenant and user as the signed-in account (if there is one yet).
+        from ..accounts import claims_from_token
+        try:
+            claims_from_token(tok)
+            self._check_account(tok)
+        except ValueError as error:
+            broker.log(f"token not used: {error}")
+            broker.set_last_error(f"its token was not used: {error}")
+            return None
+        return tok
+
     def get_token(self, verbose=True, use_device_code=False):
-        """Return an access token: silent refresh if a cached refresh token
-        works, otherwise an interactive sign-in."""
+        """Return an access token: from the identity broker when it has this
+        account, else a silent refresh if a cached refresh token works,
+        otherwise an interactive sign-in."""
+        tok = self.broker_token()
+        if tok:
+            self.set_upn_from_token(tok)
+            if verbose:
+                print(f"token: identity broker ok (expires_in={tok['expires_in']}s)")
+            return tok["access_token"]
         rec = self.tokens.load()
         if rec:
             rt = rec["refresh_token"]
