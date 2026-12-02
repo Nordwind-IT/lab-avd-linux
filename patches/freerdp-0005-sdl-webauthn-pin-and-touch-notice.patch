@@ -1,4 +1,4 @@
-From 51d38a16c82b080ce5c550a5632ff6713853b616 Mon Sep 17 00:00:00 2001
+From b71aae0e5281fe81c2b768f1ad2fe09664757306 Mon Sep 17 00:00:00 2001
 From: Eike B <147156563+eiblei@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 09:04:45 +0100
 Subject: [PATCH] sdl: PIN dialog and non-blocking touch notice for WebAuthn
@@ -29,7 +29,7 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
  client/SDL/SDL3/dialogs/sdl_dialogs.cpp       |  19 ++-
  client/SDL/SDL3/dialogs/sdl_input_widget.cpp  |  16 ++
  client/SDL/SDL3/dialogs/sdl_input_widget.hpp  |   3 +
- .../dialogs/sdl_input_widget_pair_list.cpp    |  61 ++++++--
+ .../dialogs/sdl_input_widget_pair_list.cpp    |  63 ++++++--
  client/SDL/SDL3/dialogs/sdl_notice_dialog.cpp | 148 ++++++++++++++++++
  client/SDL/SDL3/dialogs/sdl_notice_dialog.hpp |  41 +++++
  client/SDL/SDL3/dialogs/sdl_select_list.cpp   |   4 +
@@ -40,13 +40,13 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
  client/SDL/SDL3/dialogs/sdl_widget_list.cpp   |  52 +++++-
  client/SDL/SDL3/dialogs/sdl_widget_list.hpp   |  10 ++
  client/SDL/SDL3/sdl_channels.cpp              |  36 +----
- client/SDL/SDL3/sdl_freerdp.cpp               |   7 +
- 18 files changed, 368 insertions(+), 58 deletions(-)
+ client/SDL/SDL3/sdl_freerdp.cpp               |   9 ++
+ 18 files changed, 372 insertions(+), 58 deletions(-)
  create mode 100644 client/SDL/SDL3/dialogs/sdl_notice_dialog.cpp
  create mode 100644 client/SDL/SDL3/dialogs/sdl_notice_dialog.hpp
 
 diff --git a/channels/rdpewa/client/rdpewa_fido.c b/channels/rdpewa/client/rdpewa_fido.c
-index 37a5666..d1f92ba 100644
+index 37a5666..2e84fe1 100644
 --- a/channels/rdpewa/client/rdpewa_fido.c
 +++ b/channels/rdpewa/client/rdpewa_fido.c
 @@ -123,9 +123,12 @@ static bool notifyWait(rdpContext* context, HANDLE ft, fido_dev_t* dev)
@@ -58,7 +58,7 @@ index 37a5666..d1f92ba 100644
  	const DWORD status = WaitForMultipleObjects(ARRAYSIZE(hdl), hdl, FALSE, INFINITE);
  	(void)notify(context, id, true);
 +	WLog_INFO(TAG, "webauthn-ui: touch wait ended (%s)",
-+	          (status == WAIT_OBJECT_0) ? "operation finished" : "aborted");
++	          (status == WAIT_OBJECT_0) ? "key operation returned" : "aborted");
  
  	const bool rc = (status == WAIT_OBJECT_0);
  	if (!rc)
@@ -208,7 +208,7 @@ index 26235e7..fb71a36 100644
  	void init();
  };
 diff --git a/client/SDL/SDL3/dialogs/sdl_input_widget_pair_list.cpp b/client/SDL/SDL3/dialogs/sdl_input_widget_pair_list.cpp
-index 36f30a4..05e3686 100644
+index 36f30a4..2905bab 100644
 --- a/client/SDL/SDL3/dialogs/sdl_input_widget_pair_list.cpp
 +++ b/client/SDL/SDL3/dialogs/sdl_input_widget_pair_list.cpp
 @@ -22,11 +22,14 @@
@@ -226,7 +226,7 @@ index 36f30a4..05e3686 100644
  static const Uint32 vpadding = 5;
  
  SdlInputWidgetPairList::SdlInputWidgetPairList(const std::string& title,
-@@ -152,18 +155,63 @@ int SdlInputWidgetPairList::run(std::vector<std::string>& result)
+@@ -152,18 +155,65 @@ int SdlInputWidgetPairList::run(std::vector<std::string>& result)
  	if (!_window || !_renderer)
  		return -2;
  
@@ -268,7 +268,9 @@ index 36f30a4..05e3686 100644
  				throw std::exception();
  
 +			/* Some window managers (X11/XWayland) do not focus a new window on map.
-+			 * Ask again for a while, until the dialog has the keyboard focus. */
++			 * Ask again for a while, until the dialog has the keyboard focus.
++			 * Only until the first focus gain: if the user moves on to another application later,
++			 * the dialog is not raised again. */
 +			const Uint64 now = SDL_GetTicks();
 +			if (!focused)
 +			{
@@ -290,7 +292,7 @@ index 36f30a4..05e3686 100644
  			SDL_Event event = {};
  			if (!SDL_WaitEventTimeout(&event, 30))
  				continue;
-@@ -301,17 +349,8 @@ int SdlInputWidgetPairList::run(std::vector<std::string>& result)
+@@ -301,17 +351,8 @@ int SdlInputWidgetPairList::run(std::vector<std::string>& result)
  				LastActiveTextInput = m_currentActiveTextInput;
  			}
  
@@ -752,7 +754,7 @@ index ac358dd..4607010 100644
 +		sdl_notice_show(e->messageID, "Security key", e->message ? e->message : "");
  }
 diff --git a/client/SDL/SDL3/sdl_freerdp.cpp b/client/SDL/SDL3/sdl_freerdp.cpp
-index f3eb055..a4affef 100644
+index f3eb055..a1a47b6 100644
 --- a/client/SDL/SDL3/sdl_freerdp.cpp
 +++ b/client/SDL/SDL3/sdl_freerdp.cpp
 @@ -67,6 +67,7 @@
@@ -775,11 +777,13 @@ index f3eb055..a4affef 100644
  				/* The connection dialog paints on window events, so let it see them even
  				 * after the session is gone: it may still show an error message. */
  				if (sdl->getDialog().handleEvent(windowEvent))
-@@ -733,6 +739,7 @@ int main(int argc, char* argv[])
+@@ -730,6 +736,9 @@ int main(int argc, char* argv[])
+ 	ScopeGuard guard(
+ 	    [&]()
+ 	    {
++		    /* The touch notice is a child of the session window and uses fonts and text engines:
++		     * close it before the session windows are destroyed and before TTF_Quit. */
++		    sdl_notice_shutdown();
  		    sdl->cleanup();
  		    freerdp_del_signal_cleanup_handler(sdl->context(), sdl_term_handler);
  		    sdl_dialogs_uninit();
-+		    sdl_notice_shutdown();
- 		    SDL_Quit();
- 	    });
- 	if (!freerdp_add_signal_cleanup_handler(sdl->context(), sdl_term_handler))

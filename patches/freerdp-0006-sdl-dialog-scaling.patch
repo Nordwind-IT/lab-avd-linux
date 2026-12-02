@@ -1,4 +1,4 @@
-From 2c95259935dc8e111ac25e56b61ef2bdc72d3d59 Mon Sep 17 00:00:00 2001
+From 790908006bb18ae1f826be1b50626b1a637430ce Mon Sep 17 00:00:00 2001
 From: Eike B <147156563+eiblei@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 09:05:07 +0100
 Subject: [PATCH] sdl: scale the dialogs with the display
@@ -26,11 +26,11 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
  client/SDL/SDL3/dialogs/sdl_select.cpp        |   4 +-
  client/SDL/SDL3/dialogs/sdl_select_list.cpp   |  12 +-
  .../SDL3/dialogs/sdl_selectable_widget.hpp    |   4 +-
- client/SDL/SDL3/dialogs/sdl_widget.cpp        | 142 +++++++++---------
- client/SDL/SDL3/dialogs/sdl_widget.hpp        |  26 +++-
+ client/SDL/SDL3/dialogs/sdl_widget.cpp        | 148 +++++++++---------
+ client/SDL/SDL3/dialogs/sdl_widget.hpp        |  27 +++-
  client/SDL/SDL3/dialogs/sdl_widget_list.cpp   |  46 +++++-
  client/SDL/SDL3/dialogs/sdl_widget_list.hpp   |   7 +-
- 16 files changed, 218 insertions(+), 127 deletions(-)
+ 16 files changed, 220 insertions(+), 132 deletions(-)
 
 diff --git a/client/SDL/SDL3/dialogs/sdl_button.cpp b/client/SDL/SDL3/dialogs/sdl_button.cpp
 index da33c94..3574331 100644
@@ -232,7 +232,7 @@ index 892fdb9..f0b2e3a 100644
    private:
  	Uint32 _flags{};
 diff --git a/client/SDL/SDL3/dialogs/sdl_input_widget_pair_list.cpp b/client/SDL/SDL3/dialogs/sdl_input_widget_pair_list.cpp
-index 05e3686..d57d971 100644
+index 2905bab..20fd8e3 100644
 --- a/client/SDL/SDL3/dialogs/sdl_input_widget_pair_list.cpp
 +++ b/client/SDL/SDL3/dialogs/sdl_input_widget_pair_list.cpp
 @@ -18,6 +18,7 @@
@@ -284,7 +284,7 @@ index 05e3686..d57d971 100644
  
  	auto applyHighlight = [this]()
  	{
-@@ -198,7 +203,12 @@ int SdlInputWidgetPairList::run(std::vector<std::string>& result)
+@@ -200,7 +205,12 @@ int SdlInputWidgetPairList::run(std::vector<std::string>& result)
  			if (!focused)
  			{
  				if ((SDL_GetWindowFlags(_window.get()) & SDL_WINDOW_INPUT_FOCUS) != 0)
@@ -297,7 +297,7 @@ index 05e3686..d57d971 100644
  				else if ((now - lastRaise) >= 250)
  				{
  					lastRaise = now;
-@@ -370,6 +380,8 @@ int SdlInputWidgetPairList::run(std::vector<std::string>& result)
+@@ -372,6 +382,8 @@ int SdlInputWidgetPairList::run(std::vector<std::string>& result)
  	if (forward)
  		std::ignore = SDL_PushEvent(&*forward);
  
@@ -388,10 +388,10 @@ index 8be07ff..5834fa3 100644
  
    private:
 diff --git a/client/SDL/SDL3/dialogs/sdl_widget.cpp b/client/SDL/SDL3/dialogs/sdl_widget.cpp
-index b1f7841..2f96031 100644
+index b1f7841..e8f7248 100644
 --- a/client/SDL/SDL3/dialogs/sdl_widget.cpp
 +++ b/client/SDL/SDL3/dialogs/sdl_widget.cpp
-@@ -39,12 +39,47 @@
+@@ -39,12 +39,46 @@
  
  #define TAG CLIENT_TAG("SDL.widget")
  
@@ -435,13 +435,13 @@ index b1f7841..2f96031 100644
  
  SdlWidget::SdlWidget(std::shared_ptr<SDL_Renderer>& renderer, const SDL_FRect& rect)
      : _renderer(renderer),
-       _engine(TTF_CreateRendererTextEngine(renderer.get()), TTF_DestroyRendererTextEngine),
+-      _engine(TTF_CreateRendererTextEngine(renderer.get()), TTF_DestroyRendererTextEngine),
 -      _rect(rect)
 +      _rect(rect), _scale(sdl_dialog_scale(SDL_GetRenderWindow(renderer.get())))
  {
  	assert(renderer);
  
-@@ -54,7 +89,8 @@ SdlWidget::SdlWidget(std::shared_ptr<SDL_Renderer>& renderer, const SDL_FRect& r
+@@ -54,7 +88,8 @@ SdlWidget::SdlWidget(std::shared_ptr<SDL_Renderer>& renderer, const SDL_FRect& r
  		widget_log_error(false, "SDLResourceManager::get");
  	else
  	{
@@ -451,25 +451,32 @@ index b1f7841..2f96031 100644
  		if (!_font)
  			widget_log_error(false, "TTF_OpenFontRW");
  	}
-@@ -65,7 +101,7 @@ SdlWidget::SdlWidget(std::shared_ptr<SDL_Renderer>& renderer, const SDL_FRect& r
+@@ -64,8 +99,7 @@ SdlWidget::SdlWidget(std::shared_ptr<SDL_Renderer>& renderer, const SDL_FRect& r
+ SdlWidget::SdlWidget(std::shared_ptr<SDL_Renderer>& renderer, const SDL_FRect& rect,
                       SDL_IOStream* ops)
      : _renderer(renderer),
-       _engine(TTF_CreateRendererTextEngine(renderer.get()), TTF_DestroyRendererTextEngine),
+-      _engine(TTF_CreateRendererTextEngine(renderer.get()), TTF_DestroyRendererTextEngine),
 -      _rect(rect)
 +      _rect(rect), _scale(sdl_dialog_scale(SDL_GetRenderWindow(renderer.get())))
  {
  	if (ops)
  	{
-@@ -82,7 +118,7 @@ SdlWidget::SdlWidget(SdlWidget&& other) noexcept
+@@ -81,12 +115,11 @@ SdlWidget::SdlWidget(SdlWidget&& other) noexcept
+     : _renderer(std::move(other._renderer)), _backgroundcolor(other._backgroundcolor),
        _fontcolor(other._fontcolor), _text_dst(other._text_dst), _text(std::move(other._text)),
        _font(std::move(other._font)),
-       _image(std::move(other._image)), _engine(std::move(other._engine)), _rect(other._rect),
+-      _image(std::move(other._image)), _engine(std::move(other._engine)), _rect(other._rect),
 -      _wrap(other._wrap), _text_width(other._text_width)
++      _image(std::move(other._image)), _rect(other._rect),
 +      _wrap(other._wrap), _scale(other._scale)
  {
  	other._font = nullptr;
  	other._image = nullptr;
-@@ -108,66 +144,39 @@ std::shared_ptr<SDL_Texture> SdlWidget::render_text(const std::string& text, SDL
+-	other._engine = nullptr;
+ }
+ 
+ std::shared_ptr<SDL_Texture> SdlWidget::render_text(const std::string& text, SDL_Color fgcolor,
+@@ -108,66 +141,40 @@ std::shared_ptr<SDL_Texture> SdlWidget::render_text(const std::string& text, SDL
  		return nullptr;
  	}
  
@@ -519,7 +526,8 @@ index b1f7841..2f96031 100644
 +	dst = { _rect.x + pad, 0.0f, src.w / density, src.h / density };
 +	dst.y = _rect.y + (_rect.h - dst.h) / 2.0f;
 +
-+	const float avail = _rect.w - 2.0f * pad;
++	/* never negative: no room for text means an empty rectangle, not negative sizes for SDL */
++	const float avail = std::max(0.0f, _rect.w - 2.0f * pad);
 +	if (dst.w > avail)
  	{
 -		src.x = src.w - dws;
@@ -555,7 +563,7 @@ index b1f7841..2f96031 100644
  	    SDL_DestroySurface);
  	if (!surface)
  	{
-@@ -175,8 +184,7 @@ std::shared_ptr<SDL_Texture> SdlWidget::render_text_wrapped(const std::string& t
+@@ -175,8 +182,7 @@ std::shared_ptr<SDL_Texture> SdlWidget::render_text_wrapped(const std::string& t
  		return nullptr;
  	}
  
@@ -565,7 +573,7 @@ index b1f7841..2f96031 100644
  
  	auto texture = std::shared_ptr<SDL_Texture>(
  	    SDL_CreateTextureFromSurface(_renderer.get(), surface.get()), SDL_DestroyTexture);
-@@ -186,17 +194,13 @@ std::shared_ptr<SDL_Texture> SdlWidget::render_text_wrapped(const std::string& t
+@@ -186,17 +192,13 @@ std::shared_ptr<SDL_Texture> SdlWidget::render_text_wrapped(const std::string& t
  		return nullptr;
  	}
  
@@ -590,7 +598,7 @@ index b1f7841..2f96031 100644
  	return texture;
  }
  
-@@ -260,10 +264,9 @@ bool SdlWidget::wrap() const
+@@ -260,10 +262,9 @@ bool SdlWidget::wrap() const
  	return _wrap;
  }
  
@@ -602,7 +610,7 @@ index b1f7841..2f96031 100644
  	return _wrap;
  }
  
-@@ -272,6 +275,11 @@ const SDL_FRect& SdlWidget::rect() const
+@@ -272,6 +273,11 @@ const SDL_FRect& SdlWidget::rect() const
  	return _rect;
  }
  
@@ -614,7 +622,7 @@ index b1f7841..2f96031 100644
  bool SdlWidget::clear() const
  {
  	if (!_renderer)
-@@ -299,7 +307,7 @@ bool SdlWidget::update()
+@@ -299,7 +305,7 @@ bool SdlWidget::update()
  bool SdlWidget::update_text(const std::string& text)
  {
  	_text = text;
@@ -624,7 +632,7 @@ index b1f7841..2f96031 100644
  		return true;
  
 diff --git a/client/SDL/SDL3/dialogs/sdl_widget.hpp b/client/SDL/SDL3/dialogs/sdl_widget.hpp
-index 39bc51c..07469dc 100644
+index 39bc51c..11229a9 100644
 --- a/client/SDL/SDL3/dialogs/sdl_widget.hpp
 +++ b/client/SDL/SDL3/dialogs/sdl_widget.hpp
 @@ -45,6 +45,23 @@ typedef SSIZE_T ssize_t;
@@ -673,8 +681,11 @@ index 39bc51c..07469dc 100644
  	mutable std::string _text;
  
  	virtual bool clear() const;
-@@ -97,5 +115,5 @@ class SdlWidget
- 	std::shared_ptr<TTF_TextEngine> _engine = nullptr;
+@@ -94,8 +112,7 @@ class SdlWidget
+ 
+ 	std::shared_ptr<TTF_Font> _font = nullptr;
+ 	std::shared_ptr<SDL_Texture> _image = nullptr;
+-	std::shared_ptr<TTF_TextEngine> _engine = nullptr;
  	SDL_FRect _rect = {};
  	bool _wrap = false;
 -	size_t _text_width = 0;
