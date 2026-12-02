@@ -274,3 +274,19 @@ def test_known_profiles_do_not_matter_for_an_existing_account():
     fake = FakeBroker()
     saved = [{"tid": "tid-1", "oid": "oid-1", "upn": "sam@contoso.com"}]
     assert broker.acquire_feed_token("sam@contoso.com", fake.broker(), known_profiles=saved)
+
+
+def test_last_error_keeps_the_brokers_own_reason_and_no_token():
+    fake = FakeBroker(error={"errorCode": "7", "status": "InteractionRequired",
+                             "context": "MFA needed"})
+    assert broker.acquire_feed_token("sam@contoso.com", fake.broker()) is None
+    reason = broker.last_error()
+    assert "InteractionRequired" in reason and "MFA needed" in reason and "errorCode=7" in reason
+    assert fake.token not in reason
+
+
+def test_last_error_is_cleared_by_the_next_call_and_set_when_no_account_matches():
+    assert broker.acquire_feed_token("nobody@contoso.com", FakeBroker().broker()) is None
+    assert "no matching account" in broker.last_error()
+    assert broker.acquire_feed_token("sam@contoso.com", FakeBroker().broker())
+    assert broker.last_error() == ""

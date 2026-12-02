@@ -52,6 +52,22 @@ _PROBE_TIMEOUT_MS = 3000
 # The saved "System identity broker" setting (True = Automatic, False = Off).
 _saved_preference = True
 
+# Why the last acquire_feed_token() returned None although a broker was there
+# ("" when it returned a token or the broker was not asked). Kept at module level
+# because the answer stays a plain "token or None" and the GUI only needs the
+# reason to word its message; it holds the broker's error fields, never a token.
+_last_error = ""
+
+
+def last_error():
+    """The reason the broker declined the last time it was asked, or ""."""
+    return _last_error
+
+
+def set_last_error(message):
+    global _last_error
+    _last_error = message
+
 
 def set_preference(enabled):
     global _saved_preference
@@ -301,6 +317,7 @@ def acquire_feed_token(upn=None, broker=None, known_profiles=None):
     ``known_profiles`` is for adding a new account (no ``upn``): the broker's
     only account is skipped when the app already has a profile for it, because
     the user then wants a different account, which the broker cannot supply."""
+    set_last_error("")
     if not enabled():
         return None
     broker = broker or Broker()
@@ -310,6 +327,7 @@ def acquire_feed_token(upn=None, broker=None, known_profiles=None):
         account = find_account(broker.accounts(), upn)
         if account is None:
             log("no broker account matches this account; signing in the regular way")
+            set_last_error("it holds no matching account")
             return None
         if not upn and known_profiles and account_has_profile(account, known_profiles):
             log("the broker's account is already added; signing in the regular way")
@@ -317,6 +335,7 @@ def acquire_feed_token(upn=None, broker=None, known_profiles=None):
         token = broker.acquire_feed_token(account)
     except BrokerError as error:
         log(f"{error.method} failed, signing in the regular way: {error}")
+        set_last_error(f"{error.method} failed: {error}")
         return None
     log(f"acquireTokenSilently succeeded (token valid for {token['expires_in']}s)")
     return token

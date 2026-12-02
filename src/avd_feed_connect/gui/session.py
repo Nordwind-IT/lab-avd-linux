@@ -7,6 +7,7 @@ import time
 
 from ..i18n import _ as tr
 from ..accounts import claims_from_token, write_json
+from ..auth import broker
 from . import storage
 
 
@@ -93,6 +94,12 @@ class AccountSession:
                 self.client.oauth.last_refresh_error = ""
                 return True
             if not record:
+                reason = broker.last_error()
+                if reason:
+                    # Nothing else to try: say why the broker said no, instead of
+                    # telling the user to sign in with the account they chose.
+                    self.client.oauth.last_refresh_error = tr(
+                        'The identity broker declined: {reason}').format(reason=reason)
                 return False
             try:
                 tok = self.client.oauth._refresh(record['refresh_token'])

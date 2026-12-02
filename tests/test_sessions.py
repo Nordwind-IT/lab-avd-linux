@@ -115,3 +115,19 @@ def test_refresh_falls_back_when_the_broker_token_is_for_another_identity(tmp_pa
 def test_refresh_without_broker_or_refresh_token_fails(tmp_path, monkeypatch):
     owner = session(tmp_path, monkeypatch)
     assert owner.refresh() is False
+
+
+def test_refresh_says_the_broker_declined_when_there_is_no_refresh_token_to_try(tmp_path, monkeypatch):
+    from avd_feed_connect.auth import broker
+    owner = session(tmp_path, monkeypatch)
+    monkeypatch.setenv('AVD_BROKER', '1')
+    monkeypatch.setattr(broker, '_broker_is_present', lambda: True)
+    monkeypatch.setattr(broker, '_call_broker', lambda method, request: (
+        {'accounts': [{'username': 'user@example.com'}]} if method == 'getAccounts' else
+        {'brokerTokenResponse': {'error': {'status': 'InteractionRequired', 'context': 'MFA needed'}}}))
+    assert owner.client.load_token_record() is None
+    assert owner.refresh() is False
+    message = owner.client.last_refresh_error
+    assert message.startswith('The identity broker declined')
+    assert 'InteractionRequired' in message and 'MFA needed' in message
+    assert 'selected work account' not in message
