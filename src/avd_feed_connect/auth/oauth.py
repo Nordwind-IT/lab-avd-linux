@@ -186,6 +186,7 @@ class OAuthClient:
             self._check_account(tok)
         except ValueError as error:
             broker.log(f"token not used: {error}")
+            broker.set_last_error(f"its token was not used: {error}")
             return None
         return tok
 
