@@ -13,7 +13,7 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
 from ..i18n import _ as tr  # noqa: E402
-from . import key_prompts  # noqa: E402
+from . import key_prompts, x11focus  # noqa: E402
 from .localization import create  # noqa: E402
 
 try:
@@ -21,6 +21,10 @@ try:
     from gi.repository import GdkX11  # noqa: E402
 except (ValueError, ImportError):
     GdkX11 = None
+
+# Show the "click here" hint when the dialog has no keyboard focus this long
+# after it opened.
+FOCUS_HINT_MS = 1500
 
 
 def display_is_x11():
@@ -38,12 +42,27 @@ def _padded_box(margin, spacing):
     return box
 
 
+def _bring_to_front(win, session_pid):
+    """Show win above the FreeRDP session window and ask for the focus. On X11
+    the dialog becomes a transient of the session window (stacked above it,
+    not above other apps) and is activated with the current server time."""
+    win.realize()
+    surface = win.get_surface()
+    if session_pid and GdkX11 is not None and isinstance(surface, GdkX11.X11Surface):
+        timestamp = GdkX11.x11_get_server_time(surface)
+        if not x11focus.place_above_pid(surface.get_xid(), session_pid, timestamp):
+            print("Security key prompt: session window not found, showing the dialog "
+                  "without a parent", file=sys.stderr)
+    win.present()
+
+
 class KeyPrompts:
     """The PIN dialog and the touch notice for one FreeRDP session."""
 
-    def __init__(self, channel, resource_title):
+    def __init__(self, channel, resource_title, session_pid=None):
         self._channel = channel
         self._resource = resource_title
+        self._session_pid = session_pid
         self._state = key_prompts.PromptState()
         self._close_pin_dialog = None   # closes the open PIN dialog without answering
         self._notice = None
@@ -78,9 +97,8 @@ class KeyPrompts:
         # A new request replaces an open dialog. The state already points at
         # the new request, so the old dialog closes without sending anything.
         self._close_pin()
-        # No transient parent: the session window belongs to FreeRDP, and a
-        # parent from the launcher could stack the dialog below the session.
-        # No keep-above either, the dialog must not float over other apps.
+        # No keep-above: the dialog must not float over other apps. It is
+        # stacked above the session window only (see _bring_to_front).
         win = create(Gtk.Window,
                      title=tr("Security key PIN — {resource}").format(resource=self._resource),
                      resizable=False)
@@ -96,6 +114,13 @@ class KeyPrompts:
         entry = Gtk.PasswordEntry()
         entry.set_hexpand(True)
         entry.set_property("placeholder-text", tr("PIN").render())
+        # Shown when the window manager did not give this dialog the keyboard.
+        # FreeRDP ignores keys while it waits for the PIN, so nothing typed in
+        # the session window reaches the remote host; this tells the user why.
+        focus_hint = create(Gtk.Label, xalign=0, wrap=True, visible=False,
+                            label=tr("This window does not have the keyboard focus yet. "
+                                     "Click into the PIN field, then type your PIN."))
+        focus_hint.add_css_class("error")
         cancel_button = create(Gtk.Button, label=tr("Cancel"))
         ok_button = create(Gtk.Button, label=tr("Continue"))
         ok_button.add_css_class("suggested-action")
@@ -103,28 +128,37 @@ class KeyPrompts:
         buttons.set_halign(Gtk.Align.END)
         buttons.append(cancel_button)
         buttons.append(ok_button)
-        for widget in (heading, intro, entry, buttons):
+        for widget in (heading, intro, entry, focus_hint, buttons):
             box.append(widget)
         win.set_child(box)
-        open_ = [True]
+        state = {"open": True, "hint_timer": 0}
 
         def finish(pin=None):
             """Answer once: the PIN, or cancel when pin is None. Sends nothing
-            if this dialog was replaced or FreeRDP gave up on the request."""
-            if not open_[0]:
+            if this dialog was replaced or FreeRDP gave up on the request. The
+            entry is cleared and the window closed on every path."""
+            if not state["open"]:
                 return
-            open_[0] = False
-            if self._state.take_pin_request(request_id):
-                failure = (self._channel.send_pin(request_id, pin) if pin is not None
-                           else self._channel.send_cancel(request_id))
-                if failure:
-                    # FreeRDP times out on its own; the reason never holds the PIN.
-                    print(f"Security key prompt: could not answer FreeRDP ({failure})",
-                          file=sys.stderr)
-            entry.set_text("")
-            if self._close_pin_dialog is close_without_answer:
-                self._close_pin_dialog = None
-            win.destroy()
+            state["open"] = False
+            try:
+                if self._state.take_pin_request(request_id):
+                    failure = (self._channel.send_pin(request_id, pin) if pin is not None
+                               else self._channel.send_cancel(request_id))
+                    if failure:
+                        # FreeRDP times out on its own; the reason never holds the PIN.
+                        print(f"Security key prompt: could not answer FreeRDP ({failure})",
+                              file=sys.stderr)
+            except Exception as error:      # never leave the PIN in an open dialog
+                print(f"Security key prompt: answering FreeRDP failed ({type(error).__name__})",
+                      file=sys.stderr)
+            finally:
+                if state["hint_timer"]:
+                    GLib.source_remove(state["hint_timer"])
+                    state["hint_timer"] = 0
+                entry.set_text("")
+                if self._close_pin_dialog is close_without_answer:
+                    self._close_pin_dialog = None
+                win.destroy()
 
         def close_without_answer():
             finish()
@@ -142,6 +176,17 @@ class KeyPrompts:
                 return True
             return False
 
+        def check_focus():
+            state["hint_timer"] = 0
+            if state["open"] and not win.is_active():
+                focus_hint.set_visible(True)
+            return GLib.SOURCE_REMOVE
+
+        def on_active_changed(*_):
+            if win.is_active():
+                focus_hint.set_visible(False)
+                entry.grab_focus()
+
         keys = Gtk.EventControllerKey()
         keys.connect("key-pressed", on_key)
         win.add_controller(keys)
@@ -150,10 +195,12 @@ class KeyPrompts:
         cancel_button.connect("clicked", lambda *_: finish())
         win.connect("close-request", lambda *_: (finish(), True)[1])
         win.connect("destroy", lambda *_: finish())
+        win.connect("notify::is-active", on_active_changed)
         self._close_pin_dialog = close_without_answer
         win.set_focus(entry)
-        win.present()
+        _bring_to_front(win, self._session_pid)
         entry.grab_focus()
+        state["hint_timer"] = GLib.timeout_add(FOCUS_HINT_MS, check_focus)
 
     # ---- touch notice ----------------------------------------------------
     def _show_notice(self):

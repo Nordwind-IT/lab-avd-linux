@@ -104,3 +104,47 @@ def focus_pid(pid):
         return True
     finally:
         lib.XCloseDisplay(dpy)
+
+
+def _window_of_pid(lib, dpy, root, pid):
+    atom = lambda name: lib.XInternAtom(dpy, name, 0)   # noqa: E731
+    wm_pid = atom(b"_NET_WM_PID")
+    return next((w for w in _longs(lib, dpy, root, atom(b"_NET_CLIENT_LIST"), _XA_WINDOW)
+                 if pid in _longs(lib, dpy, w, wm_pid, _XA_CARDINAL)), None)
+
+
+def place_above_pid(xid, pid, timestamp=0):
+    """Make our X11 window ``xid`` a transient of ``pid``'s window (so the
+    window manager stacks it above that window only, not above everything)
+    and ask for it to be activated. ``timestamp`` is the X server time of the
+    request (0 = CurrentTime). Returns False if there's no X display or no
+    window for that process; the caller then just presents its window."""
+    try:
+        lib = _xlib()
+        lib.XSetTransientForHint.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+    except (OSError, AttributeError):
+        return False
+    dpy = lib.XOpenDisplay(None)
+    if not dpy:
+        return False
+    try:
+        root = lib.XDefaultRootWindow(dpy)
+        target = _window_of_pid(lib, dpy, root, pid)
+        if target is None:
+            return False
+        lib.XSetTransientForHint(dpy, xid, target)
+        ev = _XEvent()
+        ev.xclient.type = _CLIENT_MESSAGE
+        ev.xclient.send_event = 1
+        ev.xclient.display = dpy
+        ev.xclient.window = xid
+        ev.xclient.message_type = lib.XInternAtom(dpy, b"_NET_ACTIVE_WINDOW", 0)
+        ev.xclient.format = 32
+        ev.xclient.data[0] = _SOURCE_PAGER
+        ev.xclient.data[1] = timestamp
+        ev.xclient.data[2] = target       # the currently active window
+        lib.XSendEvent(dpy, root, 0, _SUBSTRUCTURE_MASK, ctypes.byref(ev))
+        lib.XFlush(dpy)
+        return True
+    finally:
+        lib.XCloseDisplay(dpy)

@@ -1187,3 +1187,80 @@ def test_start_browser_signin_never_uses_the_broker(app, monkeypatch):
     monkeypatch.setattr(app, '_interactive_signin', lambda *args, **kwargs: calls.append((args, kwargs)))
     app._start_browser_signin()
     assert calls == [((), {'use_broker': False})]
+
+
+# sdl-freerdp stand-in for the security key prompt: asks for the PIN over the
+# socket like patch 0008, prints only a digest of what it got on its PTY, exits.
+FAKE_FREERDP_PIN = '''
+import hashlib, os, socket, time
+sock = socket.socket(fileno=int(os.environ["FREERDP_EXTERNAL_PROMPT_FD"]))
+print("webauthn-ui: PIN request 1 sent to the application", flush=True)
+sock.sendall(b"pin-request 1 host.example.com\\n")
+answer = b""
+while not answer.endswith(b"\\n"):
+    answer += sock.recv(1)
+print("received digest", hashlib.sha256(answer[len(b"pin 1 "):-1]).hexdigest(), flush=True)
+time.sleep(0.5)
+'''
+
+
+def test_security_key_pin_reaches_only_freerdp_through_the_real_session_loop(app, tmp_path, capsys):
+    """The production reader loop (_watch_session) and the GTK dialog with a
+    FreeRDP stand-in on a real PTY: the PIN reaches FreeRDP, but not the
+    session log (the PTY copy), stdout/stderr or any file."""
+    import hashlib
+    import pty
+    import subprocess
+    import sys
+    import threading
+    import time
+    from pathlib import Path
+    from avd_feed_connect.gui import key_prompts
+    pin = '4711-unique-gui-pin'
+    a = add_saved(app, 'a', 'a@example.com')
+    app._select_account(a.id)
+    res = a.resources[0]
+    child = app._child_for('same', a)
+    child._key_prompt_note = 'app dialogs offered to FreeRDP (AVD_KEY_PROMPTS=app)'
+    channel = key_prompts.PromptChannel()
+    script = tmp_path / 'fake_freerdp.py'
+    script.write_text(FAKE_FREERDP_PIN)
+    master, slave = pty.openpty()
+    proc = subprocess.Popen([sys.executable, str(script)], env=channel.child_env(os.environ),
+                            stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+                            close_fds=True, pass_fds=(channel.child_fd(),))
+    os.close(slave)
+    channel.spawned()
+    logpath = os.path.join(a.directory, 'feed', 'prompt-session.log')
+    reader = threading.Thread(target=app._watch_session,
+                              args=(child, res, proc, master, logpath, a, None, channel), daemon=True)
+    reader.start()
+    deadline = time.monotonic() + 20
+    entry = None
+    while entry is None and time.monotonic() < deadline:
+        drain()
+        for win in Gtk.Window.list_toplevels():
+            if win.get_visible() and (win.get_title() or '').startswith('Security key PIN'):
+                entry = find_widgets(win, Gtk.PasswordEntry)[0]
+        time.sleep(0.05)
+    assert entry is not None
+    entry.set_text(pin)
+    entry.emit('activate')
+    while reader.is_alive() and time.monotonic() < deadline:
+        drain()
+        time.sleep(0.05)
+    assert not reader.is_alive()
+    proc.wait(timeout=5)
+    drain()
+
+    log = open(logpath, 'rb').read()
+    assert hashlib.sha256(pin.encode()).hexdigest().encode() in log
+    assert b'[AVD prompt] security key prompts: app dialogs offered' in log
+    assert b'[AVD prompt] PIN request 1 for host.example.com' in log
+    assert pin.encode() not in log
+    out, err = capsys.readouterr()
+    assert pin not in out + err
+    for root in (tmp_path, a.directory):
+        for path in Path(root).rglob('*'):
+            if path.is_file():
+                assert pin.encode() not in path.read_bytes(), path

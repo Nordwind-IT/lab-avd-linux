@@ -2434,7 +2434,7 @@ class AvdApp(Gtk.Application):
         note = getattr(child, "_key_prompt_note", None) or "FreeRDP's own dialogs"
         log.write(f"[AVD prompt] security key prompts: {note}\n".encode())
         log.flush()
-        windows = KeyPrompts(prompts, res["title"]) if prompts else None
+        windows = KeyPrompts(prompts, res["title"], proc.pid) if prompts else None
         sources = [master] + ([prompts] if prompts else [])
         try:
             while True:

@@ -216,5 +216,6 @@
   "PIN": "PIN",
   "Continue": "Continuar",
   "Security key": "Llave de seguridad",
-  "Touch your security key to continue.": "Toca tu llave de seguridad para continuar."
+  "Touch your security key to continue.": "Toca tu llave de seguridad para continuar.",
+  "This window does not have the keyboard focus yet. Click into the PIN field, then type your PIN.": "Esta ventana todavía no tiene el foco del teclado. Haz clic en el campo del PIN y luego escribe tu PIN."
 }

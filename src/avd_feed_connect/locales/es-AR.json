@@ -4,5 +4,6 @@
   "Please sign in with the selected work account.": "Iniciá sesión con la cuenta laboral seleccionada.",
   "Sign-in state mismatch, please retry.": "El estado de inicio de sesión no coincide. Intentá de nuevo.",
   "Enter the PIN of your security key": "Escribí el PIN de tu llave de seguridad",
-  "Touch your security key to continue.": "Tocá tu llave de seguridad para continuar."
+  "Touch your security key to continue.": "Tocá tu llave de seguridad para continuar.",
+  "This window does not have the keyboard focus yet. Click into the PIN field, then type your PIN.": "Esta ventana todavía no tiene el foco del teclado. Hacé clic en el campo del PIN y después escribí tu PIN."
 }
