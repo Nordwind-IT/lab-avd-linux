@@ -163,6 +163,16 @@ It also includes the **PulseAudio hot-unplug + rdpsnd busy-loop fixes**
 upstream) — without them, changing the audio device mid-call (e.g. plugging
 headphones during a Teams call) **freezes the whole session**.
 
+**Security keys (WebAuthn in the session).** When a website or app in the
+remote session asks for a FIDO2 security key, the PIN dialog and the "touch
+your security key" notice are shown by the app in the desktop's style, not by
+FreeRDP's own SDL windows. FreeRDP asks the app over a private socket that is
+only passed to the FreeRDP process; the PIN never goes through the terminal or
+the session log. If the app does not answer, FreeRDP gives up after two
+minutes. The session log marks these steps with `[AVD prompt]` and
+`webauthn-ui:` lines. `AVD_KEY_PROMPTS=sdl` switches back to FreeRDP's own
+dialogs; running `sdl-freerdp` by hand always uses them.
+
 ## Install
 
 [![Latest release](https://img.shields.io/github/v/release/shakeelosmani/avd_feed_connect)](https://github.com/shakeelosmani/avd_feed_connect/releases/latest)
@@ -530,6 +540,7 @@ Both methods write the same setting.
 | `AVD_SHARE` | `home` redirects your home folder into the remote session; `off` disables sharing; any other value is treated as a folder path. Overrides the **Shared folder** setting. |
 | `AVD_EXTRA_ARGS` | Extra `sdl-freerdp` flags appended verbatim, e.g. `"/gfx"`, `"/network:auto"`, or your own `/multimon` / `-multimon` (which then wins over the auto choice). |
 | `AVD_SDL_FREERDP` | Path to the `sdl-freerdp` binary (defaults to the bundled one). |
+| `AVD_KEY_PROMPTS` | `sdl` shows the security key PIN dialog and touch notice in FreeRDP's own SDL windows instead of the app's. See [The bundled FreeRDP](#the-bundled-freerdp). |
 | `AVD_TRAY` | `0`/`off` disables the tray icon (closing the window then always quits). |
 | `AVD_CLOUD` | Target a Microsoft sovereign cloud: `usgov` (Azure Government), `china` (21Vianet), or `commercial` (default). Switches the feed, sign-in, and token endpoints for the whole app as one set. |
 | `AVD_BROWSER_SIGNIN` | Force system-browser sign-in on (`1`/`on`) or off (`0`/`off`), overriding the **Use the system browser to sign in** toggle. Needed for smart card / certificate (CBA) tenants. |
