@@ -2,5 +2,7 @@
   "Leave empty to use the email domain.": "Dejá vacío para usar el dominio del correo.",
   "Please use the selected work account.": "Usá la cuenta laboral seleccionada.",
   "Please sign in with the selected work account.": "Iniciá sesión con la cuenta laboral seleccionada.",
-  "Sign-in state mismatch, please retry.": "El estado de inicio de sesión no coincide. Intentá de nuevo."
+  "Sign-in state mismatch, please retry.": "El estado de inicio de sesión no coincide. Intentá de nuevo.",
+  "Enter the PIN of your security key": "Escribí el PIN de tu llave de seguridad",
+  "Touch your security key to continue.": "Tocá tu llave de seguridad para continuar."
 }

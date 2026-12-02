@@ -209,5 +209,12 @@
   "Connected on your primary display only. Multi-monitor needs one of your displays at the top-left corner of the layout; line up your displays' top edges in your system's Display settings to use all monitors.": "Conectado solo en tu pantalla principal. El modo multimonitor necesita una de tus pantallas en la esquina superior izquierda del conjunto; alinea los bordes superiores de tus pantallas en la configuración de pantalla de tu sistema para usar todos los monitores.",
   "System identity broker": "Identity broker del sistema",
   "Signs in with the Microsoft identity broker on managed Linux devices, without a sign-in window. Applies to your next sign-in and connection.": "Inicia sesión con el Microsoft identity broker en dispositivos Linux administrados, sin ventana de inicio de sesión. Se aplica en tu próximo inicio de sesión y conexión.",
-  "The identity broker declined: {reason}": "El identity broker lo rechazó: {reason}"
+  "The identity broker declined: {reason}": "El identity broker lo rechazó: {reason}",
+  "Security key PIN — {resource}": "PIN de la llave de seguridad — {resource}",
+  "Enter the PIN of your security key": "Escribe el PIN de tu llave de seguridad",
+  "{resource} asks you to confirm with your security key.": "{resource} te pide que confirmes con tu llave de seguridad.",
+  "PIN": "PIN",
+  "Continue": "Continuar",
+  "Security key": "Llave de seguridad",
+  "Touch your security key to continue.": "Toca tu llave de seguridad para continuar."
 }

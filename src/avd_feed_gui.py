@@ -93,7 +93,8 @@ from avd_feed_connect.i18n import _ as tr, ngettext, configure, LANGUAGES  # noq
 from avd_feed_connect.gui.localization import bind, create, strings  # noqa: E402
 from avd_feed_connect.gui.theme import CSS_BASE, PALETTE_DARK, PALETTE_LIGHT  # noqa: E402
 from avd_feed_connect.gui.demo import demo_resources  # noqa: E402
-from avd_feed_connect.gui import storage, tray_menu, x11focus  # noqa: E402
+from avd_feed_connect.gui import key_prompts, storage, tray_menu, x11focus  # noqa: E402
+from avd_feed_connect.gui.key_prompt_windows import KeyPrompts  # noqa: E402
 from avd_feed_connect.gui.tray import TrayIcon  # noqa: E402
 
 from avd_feed_connect.accounts import (  # noqa: E402
@@ -2349,13 +2350,21 @@ class AvdApp(Gtk.Application):
                 self._set_connecting(res["id"], res["title"], False, session, attempt=attempt)
                 return
             master, slave = pty.openpty()
+            # Security key PIN and touch notice: FreeRDP asks us over a private
+            # socket (never the PTY, which is copied into the session log).
+            prompts = self._key_prompt_channel()
+            if prompts:
+                env = prompts.child_env(env)
             try:
                 proc = subprocess.Popen(argv, env=env, stdin=slave, stdout=slave,
                                         stderr=slave, start_new_session=True,
-                                        close_fds=True)
+                                        close_fds=True,
+                                        pass_fds=(prompts.child_fd(),) if prompts else ())
                 attempt.attach(proc)
             except Exception as error:
                 os.close(master)
+                if prompts:
+                    prompts.close()
                 if not attempt.active():
                     return
                 if attempt.is_current():
@@ -2366,6 +2375,8 @@ class AvdApp(Gtk.Application):
                 return
             finally:
                 os.close(slave)
+                if prompts:
+                    prompts.spawned()
         def publish():
             child._workspace_placement = backend.create_placement(proc, workspace_title) if workspace_title else None
             child._proc = proc
@@ -2373,16 +2384,33 @@ class AvdApp(Gtk.Application):
         if not attempt.publish(publish):
             attempt.cancel()
             os.close(master)
+            if prompts:
+                prompts.close()
             return
         GLib.idle_add(self._tray_refresh)    # Focus/Disconnect now apply
         self._set_status(tr("Launched {resource}").format(resource=res['title']), session, attempt=attempt)
-        self._watch_session(child, res, proc, master, logpath, session, attempt)
+        self._watch_session(child, res, proc, master, logpath, session, attempt, prompts)
+
+    @staticmethod
+    def _key_prompt_channel():
+        """The socket for showing the security key prompts in the app, or None
+        to leave them to FreeRDP's own SDL dialogs (AVD_KEY_PROMPTS=sdl)."""
+        if not key_prompts.enabled():
+            return None
+        try:
+            return key_prompts.PromptChannel()
+        except OSError as error:
+            print(f"Security key prompts stay in FreeRDP: {error}", file=sys.stderr)
+            return None
 
     _ANSI = _re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
 
-    def _watch_session(self, child, res, proc, master, logpath, session, attempt=None):
+    def _watch_session(self, child, res, proc, master, logpath, session, attempt=None,
+                       prompts=None):
         """Read sdl-freerdp's PTY output: flip the tile to 'Connected' on logon,
-        service each 'Browse to:' AAD prompt silently, and tidy up on exit."""
+        service each 'Browse to:' AAD prompt silently, and tidy up on exit.
+        With ``prompts`` (a key_prompts.PromptChannel) also show the security
+        key PIN dialog and touch notice FreeRDP asks for on that socket."""
         attempt = attempt or getattr(child, "_attempt", None)
         state = {"connected": False, "attempt": attempt}
         buf = b""
@@ -2399,13 +2427,26 @@ class AvdApp(Gtk.Application):
             log.write(f"[AVD auth] mode={decision.mode}; reason={decision.reason}\n".encode())
             log.write(f"[AVD auth] identity broker: {getattr(child, '_broker_note', 'unknown')}\n".encode())
             log.flush()
+        log.write(("[AVD prompt] security key prompts: offered to FreeRDP (app dialogs)\n"
+                   if prompts else
+                   "[AVD prompt] security key prompts: FreeRDP's own dialogs\n").encode())
+        log.flush()
+        windows = KeyPrompts(prompts, res["title"]) if prompts else None
+        sources = [master] + ([prompts] if prompts else [])
         try:
             while True:
                 try:
-                    r, _, _ = select.select([master], [], [], 1.0)
+                    r, _, _ = select.select(sources, [], [], 1.0)
                 except (OSError, ValueError):
                     break
-                if r:
+                if prompts is not None and prompts in r:
+                    events = prompts.read_events(log)
+                    if events is None:      # FreeRDP closed its end of the socket
+                        sources.remove(prompts)
+                        GLib.idle_add(windows.close_all)
+                    elif events:
+                        GLib.idle_add(windows.handle, events)
+                if master in r:
                     try:
                         data = os.read(master, 4096)
                     except OSError:
@@ -2420,9 +2461,13 @@ class AvdApp(Gtk.Application):
                         line = self._ANSI.sub(b"", raw).decode("utf-8", "replace").strip()
                         if line:
                             self._on_freerdp_line(child, res, master, line, state, session)
-                elif proc.poll() is not None:
+                elif not r and proc.poll() is not None:
                     break
         finally:
+            if prompts is not None:
+                # Closing our end tells a FreeRDP that still waits to give up.
+                prompts.close()
+                GLib.idle_add(windows.close_all)
             try:
                 log.close()
             except Exception:
