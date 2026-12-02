@@ -94,7 +94,7 @@ from avd_feed_connect.gui.localization import bind, create, strings  # noqa: E40
 from avd_feed_connect.gui.theme import CSS_BASE, PALETTE_DARK, PALETTE_LIGHT  # noqa: E402
 from avd_feed_connect.gui.demo import demo_resources  # noqa: E402
 from avd_feed_connect.gui import key_prompts, storage, tray_menu, x11focus  # noqa: E402
-from avd_feed_connect.gui.key_prompt_windows import KeyPrompts  # noqa: E402
+from avd_feed_connect.gui.key_prompt_windows import KeyPrompts, display_is_x11  # noqa: E402
 from avd_feed_connect.gui.tray import TrayIcon  # noqa: E402
 
 from avd_feed_connect.accounts import (  # noqa: E402
@@ -2352,7 +2352,8 @@ class AvdApp(Gtk.Application):
             master, slave = pty.openpty()
             # Security key PIN and touch notice: FreeRDP asks us over a private
             # socket (never the PTY, which is copied into the session log).
-            prompts = self._key_prompt_channel()
+            prompts, child._key_prompt_note = self._key_prompt_channel()
+            env = key_prompts.without_prompt_env(env)
             if prompts:
                 env = prompts.child_env(env)
             try:
@@ -2393,15 +2394,18 @@ class AvdApp(Gtk.Application):
 
     @staticmethod
     def _key_prompt_channel():
-        """The socket for showing the security key prompts in the app, or None
-        to leave them to FreeRDP's own SDL dialogs (AVD_KEY_PROMPTS=sdl)."""
-        if not key_prompts.enabled():
-            return None
-        try:
-            return key_prompts.PromptChannel()
-        except OSError as error:
-            print(f"Security key prompts stay in FreeRDP: {error}", file=sys.stderr)
-            return None
+        """The socket for showing the security key prompts in the app and the
+        session log note, or (None, note) to leave them to FreeRDP's own SDL
+        dialogs: unless AVD_KEY_PROMPTS=app, and always on native Wayland."""
+        offer, note = key_prompts.decide(os.environ, display_is_x11())
+        if offer:
+            try:
+                return key_prompts.PromptChannel(), note
+            except OSError as error:
+                note = f"FreeRDP's own dialogs: no prompt socket ({error})"
+        if os.environ.get(key_prompts.OPT_IN_VAR):
+            print(f"Security key prompts: {note}", file=sys.stderr)
+        return None, note
 
     _ANSI = _re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -2427,9 +2431,8 @@ class AvdApp(Gtk.Application):
             log.write(f"[AVD auth] mode={decision.mode}; reason={decision.reason}\n".encode())
             log.write(f"[AVD auth] identity broker: {getattr(child, '_broker_note', 'unknown')}\n".encode())
             log.flush()
-        log.write(("[AVD prompt] security key prompts: offered to FreeRDP (app dialogs)\n"
-                   if prompts else
-                   "[AVD prompt] security key prompts: FreeRDP's own dialogs\n").encode())
+        note = getattr(child, "_key_prompt_note", None) or "FreeRDP's own dialogs"
+        log.write(f"[AVD prompt] security key prompts: {note}\n".encode())
         log.flush()
         windows = KeyPrompts(prompts, res["title"]) if prompts else None
         sources = [master] + ([prompts] if prompts else [])

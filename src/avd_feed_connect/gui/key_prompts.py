@@ -23,15 +23,20 @@ cannot be echoed or read as the answer to another prompt.
 Rules for this module: the PIN is never logged, printed, stored in a file or
 put into the environment. Everything FreeRDP sends here is safe to log (it
 never contains the PIN).
+
+While a PIN request is open, FreeRDP sends no keys to the session and drops
+its keyboard grab, so a PIN typed into the session window by mistake stays
+local.
 """
-import os
 import socket
 import sys
+import threading
 from dataclasses import dataclass
 
 ENV_VAR = "FREERDP_EXTERNAL_PROMPT_FD"
-# AVD_KEY_PROMPTS=sdl keeps FreeRDP's own SDL dialogs (no socket is passed).
-OPT_OUT_VAR = "AVD_KEY_PROMPTS"
+# AVD_KEY_PROMPTS=app turns the app-side prompts on; anything else keeps
+# FreeRDP's own SDL dialogs (opt-in while the focus handling is new).
+OPT_IN_VAR = "AVD_KEY_PROMPTS"
 # FreeRDP reads answer lines of at most 511 bytes. A CTAP2 PIN has at most 63.
 MAX_PIN_BYTES = 255
 # Lines from FreeRDP are short; anything longer is not ours and is skipped.
@@ -59,10 +64,27 @@ class TouchEnded:
     wait_id: int
 
 
-def enabled(environ=None):
-    """True unless the user asked for FreeRDP's own dialogs."""
-    env = os.environ if environ is None else environ
-    return env.get(OPT_OUT_VAR, "").strip().lower() not in ("sdl", "off", "0", "no")
+def decide(environ, display_is_x11):
+    """Whether to offer FreeRDP the app-side prompts, and the session log note
+    that says why. Only with AVD_KEY_PROMPTS=app, and only when the app's own
+    windows are X11 windows: then the dialog can be made transient for the
+    session window and activated. On native Wayland the app has no way to
+    bring a window in front of the (XWayland) session, so the PIN dialog could
+    open behind it; FreeRDP's own dialog is the safer choice there."""
+    if environ.get(OPT_IN_VAR, "").strip().lower() != "app":
+        return False, "FreeRDP's own dialogs (AVD_KEY_PROMPTS=app uses the app's)"
+    if not display_is_x11:
+        return False, ("FreeRDP's own dialogs: the app runs on native Wayland and "
+                       "cannot bring its dialog in front of the session")
+    return True, "app dialogs offered to FreeRDP (AVD_KEY_PROMPTS=app)"
+
+
+def without_prompt_env(env):
+    """A copy of env without the descriptor variable, so a value inherited from
+    the app's own environment can never reach FreeRDP."""
+    env = dict(env)
+    env.pop(ENV_VAR, None)
+    return env
 
 
 def _number(text):
@@ -107,7 +129,8 @@ def describe(event):
 
 class LineSplitter:
     """Collect bytes from the socket into whole lines; keep a partial line
-    until the rest arrives. A line that grows past MAX_LINE_BYTES is dropped."""
+    until the rest arrives. A line longer than MAX_LINE_BYTES is dropped,
+    whether it arrives in pieces or all at once."""
 
     def __init__(self):
         self._partial = b""
@@ -121,6 +144,9 @@ class LineSplitter:
             line, self._partial = self._partial.split(b"\n", 1)
             if self._skipping:
                 self._skipping = False
+                continue
+            if len(line) > MAX_LINE_BYTES:
+                self.dropped += 1
                 continue
             lines.append(line)
         if len(self._partial) > MAX_LINE_BYTES:
@@ -189,12 +215,15 @@ class PromptState:
 class PromptChannel:
     """The app's end of the socket pair for one FreeRDP process.
 
-    read_events runs on the session reader thread, send_pin/send_cancel on the
-    GTK main thread; a stream socket can be read and written concurrently."""
+    read_events and close run on the session reader thread, send_pin and
+    send_cancel on the GTK main thread. A stream socket can be read and written
+    concurrently, but it must not be closed while a send is under way (the
+    descriptor number could be reused by another file): _send_lock orders them."""
 
     def __init__(self):
         self._sock, self._child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self._lines = LineSplitter()
+        self._send_lock = threading.Lock()
         self.closed = False
 
     def child_fd(self):
@@ -249,27 +278,31 @@ class PromptChannel:
         except ValueError as error:
             return str(error)
         try:
-            self._sock.sendall(line)
-            return None
-        except OSError as error:
-            return f"{type(error).__name__}: {error.strerror or error}"
+            return self._send(line)
         finally:
             # Python cannot wipe str copies, but this buffer at least is gone.
             line[:] = bytes(len(line))
 
     def send_cancel(self, request_id):
         """Tell FreeRDP the user cancelled. Returns None or the failure reason."""
-        try:
-            self._sock.sendall(b"cancel %d\n" % request_id)
-            return None
-        except OSError as error:
-            return f"{type(error).__name__}: {error.strerror or error}"
+        return self._send(b"cancel %d\n" % request_id)
+
+    def _send(self, data):
+        with self._send_lock:
+            if self.closed:
+                return "the session has ended"
+            try:
+                self._sock.sendall(data)
+                return None
+            except OSError as error:
+                return f"{type(error).__name__}: {error.strerror or error}"
 
     def close(self):
         self.spawned()
-        if not self.closed:
-            self.closed = True
-            self._sock.close()
+        with self._send_lock:
+            if not self.closed:
+                self.closed = True
+                self._sock.close()
 
     @staticmethod
     def _log(log, text):

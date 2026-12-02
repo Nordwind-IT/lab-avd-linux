@@ -91,12 +91,30 @@ def test_state_touch_notice_follows_the_current_wait():
     assert state.handle(kp.TouchEnded(2)) is None
 
 
-@pytest.mark.parametrize("value,on", [
-    (None, True), ("", True), ("app", True), ("sdl", False), ("SDL ", False), ("off", False),
+@pytest.mark.parametrize("value,x11,offer", [
+    (None, True, False), ("", True, False), ("sdl", True, False), ("on", True, False),
+    ("app", True, True), (" APP ", True, True), ("app", False, False),
 ])
-def test_opt_out(value, on):
-    env = {} if value is None else {kp.OPT_OUT_VAR: value}
-    assert kp.enabled(env) is on
+def test_prompts_are_opt_in_and_x11_only(value, x11, offer):
+    env = {} if value is None else {kp.OPT_IN_VAR: value}
+    offered, note = kp.decide(env, x11)
+    assert offered is offer
+    assert note.startswith("app dialogs") is offer
+    if value == "app" and not x11:
+        assert "Wayland" in note
+
+
+def test_inherited_descriptor_variable_never_reaches_freerdp():
+    env = {"PATH": "/bin", kp.ENV_VAR: "3"}
+    assert kp.without_prompt_env(env) == {"PATH": "/bin"}
+    assert env[kp.ENV_VAR] == "3"
+
+
+def test_overlong_line_in_one_read_is_dropped():
+    lines = kp.LineSplitter()
+    long_line = b"pin-request 1 " + b"x" * kp.MAX_LINE_BYTES
+    assert lines.feed(long_line + b"\ntouch-end 2\n") == [b"touch-end 2"]
+    assert lines.dropped == 1
 
 
 def test_channel_env_only_names_the_descriptor():
@@ -136,6 +154,41 @@ def test_cancel_and_stale_requests_on_the_wire():
         channel.close()
 
 
+def test_answer_after_abort_is_not_sent():
+    channel = kp.PromptChannel()
+    freerdp = socket.socket(fileno=os.dup(channel.child_fd()))
+    channel.spawned()
+    try:
+        freerdp.sendall(b"pin-request 4 host\npin-abort 4\n")
+        state = kp.PromptState()
+        actions = [state.handle(e) for e in channel.read_events(io.BytesIO())]
+        assert actions == ["show-pin", "close-pin"]
+        # The user answers the (already closing) dialog late: nothing goes out.
+        assert state.take_pin_request(4) is False
+        freerdp.settimeout(0.2)
+        with pytest.raises(socket.timeout):
+            freerdp.recv(100)
+    finally:
+        freerdp.close()
+        channel.close()
+
+
+def test_peer_death_is_reported_without_the_pin(capsys):
+    channel = kp.PromptChannel()
+    freerdp = socket.socket(fileno=os.dup(channel.child_fd()))
+    channel.spawned()
+    freerdp.close()                                   # FreeRDP died
+    try:
+        assert channel.read_events(io.BytesIO()) is None
+        reason = channel.send_pin(1, PIN)
+        assert reason and PIN not in reason
+    finally:
+        channel.close()
+    assert channel.send_pin(1, PIN) == "the session has ended"
+    out, err = capsys.readouterr()
+    assert PIN not in out + err
+
+
 # A stand-in for sdl-freerdp with patch 0008: it runs on a PTY like the real
 # client, asks for the PIN over the socket and prints only a digest of what it
 # received, then waits until the app closes the socket.
@@ -155,9 +208,11 @@ FAKE_FREERDP = textwrap.dedent("""
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="needs Linux /proc")
 def test_pin_reaches_freerdp_but_no_log_output_argv_or_environment(tmp_path, capsys):
-    """Feed a PIN through the whole app-side path with a FreeRDP stand-in on
-    a real PTY (echo left ON) and check it is absent from the PTY copy that
-    becomes the session log, the session log itself, the app's stdout and
+    """Protocol level, runs without GTK: feed a PIN through the channel with a
+    FreeRDP stand-in on a real PTY (echo left ON; this loop mirrors the
+    production one, which test_gui_accounts drives where GTK is available)
+    and check it is absent from the PTY copy that becomes the session log,
+    the session log itself, the app's stdout and
     stderr, the child's argv and environment and every file written."""
     channel = kp.PromptChannel()
     master, slave = pty.openpty()

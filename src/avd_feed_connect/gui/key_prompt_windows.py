@@ -16,6 +16,20 @@ from ..i18n import _ as tr  # noqa: E402
 from . import key_prompts  # noqa: E402
 from .localization import create  # noqa: E402
 
+try:
+    gi.require_version("GdkX11", "4.0")
+    from gi.repository import GdkX11  # noqa: E402
+except (ValueError, ImportError):
+    GdkX11 = None
+
+
+def display_is_x11():
+    """True if the app's own windows are X11 windows (X11 session, or the app
+    forced onto XWayland); only then can the PIN dialog be stacked above the
+    session window and activated."""
+    display = Gdk.Display.get_default()
+    return GdkX11 is not None and isinstance(display, GdkX11.X11Display)
+
 
 def _padded_box(margin, spacing):
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=spacing)
