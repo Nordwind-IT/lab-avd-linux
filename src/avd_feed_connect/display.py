@@ -112,3 +112,63 @@ def multimon_will_wedge_now():
         return multimon_will_wedge(monitor_layout())
     except Exception:
         return False
+
+
+# --- remote display scale ---------------------------------------------------
+# The remote session is drawn by the FreeRDP child, which is an X11 program
+# (XWayland on a Wayland desktop). The right remote scale is therefore the scale
+# X11 programs are told to use, published by the desktop as ``Xft.dpi`` (96 = 100%).
+# GTK's own scale factor is a whole number and rounds 125% up to 200%, which made
+# the remote desktop far too large on fractionally scaled desktops (KDE Plasma).
+
+def scale_percent_from_dpi(dpi):
+    """Turn an ``Xft.dpi`` value into an RDP desktop scale in percent: snapped to
+    the 25% steps Windows offers and kept inside RDP's 100–500 range. ``None``
+    for a missing or nonsensical value."""
+    try:
+        dpi = float(dpi)
+    except (TypeError, ValueError):
+        return None
+    if not 48 <= dpi <= 960:      # outside any real display: treat as unreadable
+        return None
+    percent = int(dpi / 96 * 100 / 25 + 0.5) * 25
+    return min(500, max(100, percent))
+
+
+def parse_xft_dpi(resources):
+    """Find ``Xft.dpi`` in the text of the X resource database, or ``None``."""
+    for line in (resources or "").splitlines():
+        key, _, value = line.partition(":")
+        if key.strip() == "Xft.dpi":
+            return value.strip() or None
+    return None
+
+
+def x11_scale_percent():
+    """The scale X11 programs should use, in percent, or ``None`` when it cannot
+    be read (no X11, libs missing, desktop publishes no ``Xft.dpi``). The caller
+    then falls back to GTK's whole-number scale."""
+    if not os.environ.get("DISPLAY"):
+        return None
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+    except OSError:
+        return None
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    # The returned string belongs to Xlib and must not be freed.
+    x11.XResourceManagerString.restype = ctypes.c_char_p
+    x11.XResourceManagerString.argtypes = [ctypes.c_void_p]
+
+    dpy = x11.XOpenDisplay(None)
+    if not dpy:
+        return None
+    try:
+        raw = x11.XResourceManagerString(dpy)
+        text = raw.decode("utf-8", "replace") if raw else ""
+    except Exception:
+        return None
+    finally:
+        x11.XCloseDisplay(dpy)
+    return scale_percent_from_dpi(parse_xft_dpi(text))
