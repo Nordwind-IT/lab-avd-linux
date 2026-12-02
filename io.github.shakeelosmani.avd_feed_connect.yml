@@ -352,7 +352,9 @@ modules:
           - patches/freerdp-0003-sso-mib-account-hint-and-opt-out.patch
       # SDL client: when the app passes a socket in FREERDP_EXTERNAL_PROMPT_FD,
       # the security key PIN dialog and the touch notice are shown by the app
-      # (GTK) instead of the SDL windows; the PIN only travels over that socket.
+      # (GTK) instead of the SDL windows; the PIN only travels over that socket,
+      # and no keys go to the session while it is asked. Socket set up at
+      # start (close-on-exec, variable removed). Linux only.
       # Without the variable the SDL dialogs of 0005/0006 stay. Applies on top
       # of 0005.
       - type: patch

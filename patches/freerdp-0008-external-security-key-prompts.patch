@@ -1,4 +1,4 @@
-From 83cbdc0d563cce0d05302511f5c259646d074c1c Mon Sep 17 00:00:00 2001
+From ea06b676e0d8b51582c6773063d464e042930dae Mon Sep 17 00:00:00 2001
 From: Eike B <147156563+eiblei@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 11:31:56 +0100
 Subject: [PATCH] sdl: let the starting application show the security key
@@ -10,8 +10,12 @@ toolkit) may want to show the WebAuthn security key PIN dialog and the
 rest of its windows.
 
 Opt-in: the application passes one end of a connected stream socket and
-names its descriptor in FREERDP_EXTERNAL_PROMPT_FD. Without the variable, or
-if the descriptor is not a socket, the SDL dialogs are used as before.
+names its descriptor in FREERDP_EXTERNAL_PROMPT_FD. At client start the
+descriptor is checked to be a socket, set close-on-exec and the variable is
+removed from the environment, so programs the client starts inherit
+neither. Without the variable, if the descriptor is not a socket, on other
+platforms than Linux, or once the socket fails, the SDL dialogs are used as
+before.
 
 On the socket the client writes "pin-request <id> <target>", "pin-abort
 <id>", "touch-start <id>" and "touch-end <id>" lines and reads "pin <id>
@@ -19,19 +23,28 @@ On the socket the client writes "pin-request <id> <target>", "pin-abort
 environment. A PIN request gives up after 120 seconds, on disconnect or when
 the socket closes, and then returns FALSE like a cancelled SDL dialog.
 Answers for another request id are discarded without logging them. The
-notice falls back to the SDL window if the socket is unusable.
+target is cut to 256 bytes.
 
-webauthn-ui: INFO lines report the external prompt, the request id and the
-outcome, never the PIN.
+While a PIN request is open, no keyboard event is sent to the session and
+the keyboard grab is released (and refused), so the window manager can give
+the keys to the application's dialog and a PIN typed into the session window
+by mistake never reaches the remote host. The grab is restored for the
+window that had it and still has the pointer when the request ends, on every
+path. Pointer input continues; fullscreen is left alone.
+
+webauthn-ui: INFO lines report the external prompt, the request id, the
+outcome and when keyboard input is suspended and resumed, never the PIN.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  client/SDL/SDL3/dialogs/CMakeLists.txt        |   2 +
  client/SDL/SDL3/dialogs/sdl_dialogs.cpp       |  13 +
- .../SDL/SDL3/dialogs/sdl_external_prompt.cpp  | 309 ++++++++++++++++++
- .../SDL/SDL3/dialogs/sdl_external_prompt.hpp  |  52 +++
+ .../SDL/SDL3/dialogs/sdl_external_prompt.cpp  | 409 ++++++++++++++++++
+ .../SDL/SDL3/dialogs/sdl_external_prompt.hpp  |  64 +++
  client/SDL/SDL3/sdl_channels.cpp              |   7 +-
- 5 files changed, 382 insertions(+), 1 deletion(-)
+ client/SDL/SDL3/sdl_freerdp.cpp               |   4 +
+ client/SDL/SDL3/sdl_input.cpp                 |   8 +-
+ 7 files changed, 505 insertions(+), 2 deletions(-)
  create mode 100644 client/SDL/SDL3/dialogs/sdl_external_prompt.cpp
  create mode 100644 client/SDL/SDL3/dialogs/sdl_external_prompt.hpp
 
@@ -81,10 +94,10 @@ index 8e1417e..ce4d1f3 100644
  	if (reason == AUTH_FIDO_PIN)
 diff --git a/client/SDL/SDL3/dialogs/sdl_external_prompt.cpp b/client/SDL/SDL3/dialogs/sdl_external_prompt.cpp
 new file mode 100644
-index 0000000..7b384fe
+index 0000000..176857b
 --- /dev/null
 +++ b/client/SDL/SDL3/dialogs/sdl_external_prompt.cpp
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,409 @@
 +/**
 + * FreeRDP: A Remote Desktop Protocol Implementation
 + * SDL Client: security key prompts shown by the application that started the client
@@ -111,7 +124,14 @@ index 0000000..7b384fe
 +
 +#define TAG CLIENT_TAG("SDL.prompt")
 +
-+#if defined(_WIN32)
++#if !defined(__linux__)
++
++/* The socket handling below relies on Linux interfaces (MSG_NOSIGNAL) and is only used
++ * and tested there. Elsewhere the SDL dialogs are always used. */
++
++void sdl_external_prompt_init()
++{
++}
 +
 +bool sdl_external_prompt_enabled()
 +{
@@ -131,6 +151,11 @@ index 0000000..7b384fe
 +	return false;
 +}
 +
++bool sdl_external_prompt_keyboard_suspended()
++{
++	return false;
++}
++
 +#else
 +
 +#include <algorithm>
@@ -141,12 +166,16 @@ index 0000000..7b384fe
 +#include <cstring>
 +#include <mutex>
 +#include <string>
++#include <tuple>
++#include <vector>
 +
 +#include <fcntl.h>
 +#include <poll.h>
 +#include <sys/socket.h>
 +#include <sys/stat.h>
 +#include <unistd.h>
++
++#include <SDL3/SDL.h>
 +
 +#include <winpr/crt.h>
 +#include <winpr/sysinfo.h>
@@ -160,55 +189,92 @@ index 0000000..7b384fe
 +/* A CTAP2 PIN has at most 63 bytes. A longer line is not a valid answer. */
 +constexpr size_t maxLine = 512;
 +
-+std::once_flag g_initOnce;
-+int g_fd = -1;
++/* The target is only shown in the dialog title */
++constexpr size_t maxTarget = 256;
++
++std::atomic<int> g_fd{ -1 };
 +std::atomic<bool> g_broken{ false };
 +std::mutex g_writeLock; /* lines from different threads must not interleave */
 +std::mutex g_pinLock;   /* one PIN request at a time, so there is only one reader */
 +std::atomic<uint64_t> g_nextId{ 1 };
 +
-+void init()
-+{
-+	// NOLINTNEXTLINE(concurrency-mt-unsafe)
-+	const char* value = getenv("FREERDP_EXTERNAL_PROMPT_FD");
-+	if (!value || (*value == '\0'))
-+		return;
-+
-+	char* end = nullptr;
-+	errno = 0;
-+	const long fd = strtol(value, &end, 10);
-+	if ((errno != 0) || !end || (*end != '\0') || (fd < 0) || (fd > INT32_MAX))
-+	{
-+		WLog_WARN(TAG, "webauthn-ui: FREERDP_EXTERNAL_PROMPT_FD is not a descriptor number, "
-+		               "using the SDL dialogs");
-+		return;
-+	}
-+
-+	struct stat st = {};
-+	if ((fstat(static_cast<int>(fd), &st) != 0) || !S_ISSOCK(st.st_mode))
-+	{
-+		WLog_WARN(TAG, "webauthn-ui: FREERDP_EXTERNAL_PROMPT_FD %ld is not a socket, "
-+		               "using the SDL dialogs",
-+		          fd);
-+		return;
-+	}
-+
-+	/* Programs the client starts must not inherit the socket */
-+	(void)fcntl(static_cast<int>(fd), F_SETFD, FD_CLOEXEC);
-+	g_fd = static_cast<int>(fd);
-+	WLog_INFO(TAG, "webauthn-ui: security key prompts are shown by the application "
-+	               "(external prompt)");
-+}
++std::atomic<bool> g_keyboardSuspended{ false };
++std::vector<SDL_WindowID> g_grabbedWindows; /* SDL main thread only */
 +
 +void mark_broken(const char* reason)
 +{
 +	if (!g_broken.exchange(true))
-+		WLog_WARN(TAG, "webauthn-ui: external prompt socket unusable (%s)", reason);
++		WLog_WARN(TAG, "webauthn-ui: external prompt socket unusable (%s), using the SDL dialogs",
++		          reason);
 +}
++
++/* Runs on the SDL main thread: let go of the keyboard so the window manager can give the
++ * keys to the application's PIN dialog. Remember which window had the grab. */
++void release_keyboard_grabs([[maybe_unused]] void* userdata)
++{
++	g_grabbedWindows.clear();
++	int count = 0;
++	SDL_Window** windows = SDL_GetWindows(&count);
++	if (!windows)
++		return;
++	for (int i = 0; i < count; i++)
++	{
++		if (!SDL_GetWindowKeyboardGrab(windows[i]))
++			continue;
++		g_grabbedWindows.push_back(SDL_GetWindowID(windows[i]));
++		if (!SDL_SetWindowKeyboardGrab(windows[i], false))
++			WLog_WARN(TAG, "webauthn-ui: could not release the keyboard grab: %s", SDL_GetError());
++	}
++	SDL_free(static_cast<void*>(windows));
++}
++
++/* Runs on the SDL main thread: grab the keyboard again, but only for a window that had it
++ * and still has the pointer (the client grabs on pointer enter and releases on leave). */
++void restore_keyboard_grabs([[maybe_unused]] void* userdata)
++{
++	SDL_Window* pointer = SDL_GetMouseFocus();
++	for (const auto id : g_grabbedWindows)
++	{
++		SDL_Window* window = SDL_GetWindowFromID(id);
++		if (window && (window == pointer))
++			std::ignore = SDL_SetWindowKeyboardGrab(window, true);
++	}
++	g_grabbedWindows.clear();
++}
++
++/* While it exists, no key reaches the session and the keyboard is not grabbed. Every way
++ * out of a PIN request (answer, cancel, timeout, disconnect, broken socket) ends it. */
++class KeyboardSuspension
++{
++  public:
++	explicit KeyboardSuspension(uint64_t id) : _id(id)
++	{
++		g_keyboardSuspended = true;
++		WLog_INFO(TAG, "webauthn-ui: keyboard input to the session suspended for PIN request %" PRIu64,
++		          _id);
++		if (!SDL_RunOnMainThread(release_keyboard_grabs, nullptr, false))
++			WLog_WARN(TAG, "webauthn-ui: could not release the keyboard grab: %s", SDL_GetError());
++	}
++
++	~KeyboardSuspension()
++	{
++		g_keyboardSuspended = false;
++		if (!SDL_RunOnMainThread(restore_keyboard_grabs, nullptr, false))
++			WLog_WARN(TAG, "webauthn-ui: could not restore the keyboard grab: %s", SDL_GetError());
++		WLog_INFO(TAG, "webauthn-ui: keyboard input to the session resumed after PIN request %" PRIu64,
++		          _id);
++	}
++
++	KeyboardSuspension(const KeyboardSuspension&) = delete;
++	KeyboardSuspension& operator=(const KeyboardSuspension&) = delete;
++
++  private:
++	uint64_t _id;
++};
 +
 +bool send_line(const std::string& line)
 +{
-+	if (g_broken)
++	if (!sdl_external_prompt_enabled())
 +		return false;
 +
 +	std::lock_guard<std::mutex> lock(g_writeLock);
@@ -216,7 +282,7 @@ index 0000000..7b384fe
 +	while (done < line.size())
 +	{
 +		/* MSG_NOSIGNAL: an application that is gone must not kill the client with SIGPIPE */
-+		const ssize_t rc = send(g_fd, line.data() + done, line.size() - done, MSG_NOSIGNAL);
++		const ssize_t rc = send(g_fd.load(), line.data() + done, line.size() - done, MSG_NOSIGNAL);
 +		if ((rc < 0) && (errno == EINTR))
 +			continue;
 +		if (rc <= 0)
@@ -229,10 +295,18 @@ index 0000000..7b384fe
 +	return true;
 +}
 +
-+/* The target is shown in the dialog title. Control characters would break the line format. */
++/* The target is shown in the dialog title. Control characters would break the line format,
++ * and a long name is cut (at a UTF-8 character boundary). */
 +std::string printable(const char* text)
 +{
 +	std::string result = text ? text : "";
++	if (result.size() > maxTarget)
++	{
++		size_t cut = maxTarget;
++		while ((cut > 0) && ((static_cast<unsigned char>(result[cut]) & 0xC0) == 0x80))
++			cut--;
++		result.resize(cut);
++	}
 +	for (auto& c : result)
 +	{
 +		const auto u = static_cast<unsigned char>(c);
@@ -267,7 +341,7 @@ index 0000000..7b384fe
 +		if (now >= deadline)
 +			return ReadResult::Timeout;
 +
-+		struct pollfd pfd = { g_fd, POLLIN, 0 };
++		struct pollfd pfd = { g_fd.load(), POLLIN, 0 };
 +		const int ready = poll(&pfd, 1, static_cast<int>(std::min<UINT64>(250, deadline - now)));
 +		if ((ready < 0) && (errno != EINTR))
 +			return ReadResult::Failed;
@@ -275,7 +349,7 @@ index 0000000..7b384fe
 +			continue;
 +
 +		char c = 0;
-+		const ssize_t got = recv(g_fd, &c, 1, 0);
++		const ssize_t got = recv(g_fd.load(), &c, 1, 0);
 +		if ((got < 0) && ((errno == EINTR) || (errno == EAGAIN)))
 +			continue;
 +		if (got < 0)
@@ -298,10 +372,48 @@ index 0000000..7b384fe
 +}
 +} // namespace
 +
++void sdl_external_prompt_init()
++{
++	// NOLINTNEXTLINE(concurrency-mt-unsafe)
++	const char* value = getenv("FREERDP_EXTERNAL_PROMPT_FD");
++	if (!value)
++		return;
++
++	char* end = nullptr;
++	errno = 0;
++	const long fd = strtol(value, &end, 10);
++	struct stat st = {};
++	if ((errno != 0) || !end || (*end != '\0') || (fd < 0) || (fd > INT32_MAX))
++		WLog_WARN(TAG, "webauthn-ui: FREERDP_EXTERNAL_PROMPT_FD is not a descriptor number, "
++		               "using the SDL dialogs");
++	else if ((fstat(static_cast<int>(fd), &st) != 0) || !S_ISSOCK(st.st_mode))
++		WLog_WARN(TAG, "webauthn-ui: FREERDP_EXTERNAL_PROMPT_FD %ld is not a socket, "
++		               "using the SDL dialogs",
++		          fd);
++	else if (fcntl(static_cast<int>(fd), F_SETFD, FD_CLOEXEC) != 0)
++		WLog_WARN(TAG, "webauthn-ui: cannot set close-on-exec on the prompt socket, "
++		               "using the SDL dialogs");
++	else
++	{
++		g_fd = static_cast<int>(fd);
++		WLog_INFO(TAG, "webauthn-ui: security key prompts are shown by the application "
++		               "(external prompt)");
++	}
++
++	/* Programs the client starts must neither inherit the socket nor see a descriptor number
++	 * that could refer to something else in their process. */
++	// NOLINTNEXTLINE(concurrency-mt-unsafe)
++	(void)unsetenv("FREERDP_EXTERNAL_PROMPT_FD");
++}
++
 +bool sdl_external_prompt_enabled()
 +{
-+	std::call_once(g_initOnce, init);
-+	return g_fd >= 0;
++	return (g_fd >= 0) && !g_broken;
++}
++
++bool sdl_external_prompt_keyboard_suspended()
++{
++	return g_keyboardSuspended;
 +}
 +
 +BOOL sdl_external_prompt_pin(rdpContext* context, const char* target, char** pin)
@@ -318,6 +430,9 @@ index 0000000..7b384fe
 +	const std::string number = std::to_string(id);
 +	const std::string answerPrefix = "pin " + number + " ";
 +	const std::string cancelLine = "cancel " + number;
++
++	/* Before asking: from now on a PIN typed into the session window stays local */
++	KeyboardSuspension suspension(id);
 +
 +	if (!send_line("pin-request " + number + " " + printable(target) + "\n"))
 +	{
@@ -387,8 +502,6 @@ index 0000000..7b384fe
 +
 +bool sdl_external_prompt_touch(uint64_t id, bool start)
 +{
-+	if (!sdl_external_prompt_enabled())
-+		return false;
 +	return send_line(std::string(start ? "touch-start " : "touch-end ") + std::to_string(id) +
 +	                 "\n");
 +}
@@ -396,10 +509,10 @@ index 0000000..7b384fe
 +#endif
 diff --git a/client/SDL/SDL3/dialogs/sdl_external_prompt.hpp b/client/SDL/SDL3/dialogs/sdl_external_prompt.hpp
 new file mode 100644
-index 0000000..7e9f8a6
+index 0000000..60c1472
 --- /dev/null
 +++ b/client/SDL/SDL3/dialogs/sdl_external_prompt.hpp
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,64 @@
 +/**
 + * FreeRDP: A Remote Desktop Protocol Implementation
 + * SDL Client: security key prompts shown by the application that started the client
@@ -427,6 +540,7 @@ index 0000000..7e9f8a6
 + *  dialog and the "touch your security key" notice itself, in its own toolkit. It passes one
 + *  end of a connected stream socket to the client and names its descriptor number in the
 + *  environment variable FREERDP_EXTERNAL_PROMPT_FD. Without that variable nothing changes.
++ *  Linux only; elsewhere the functions below report "not enabled".
 + *
 + *  Lines on the socket, UTF-8, terminated by '\n', <id> is a decimal number:
 + *    client -> application:  "pin-request <id> <target>"   ask for the PIN
@@ -437,10 +551,17 @@ index 0000000..7e9f8a6
 + *                            "cancel <id>"                 the user cancelled request <id>
 + *
 + *  The PIN only travels over this private socket: it is never printed, logged or put into
-+ *  the environment or the command line.
++ *  the environment or the command line. While a PIN request is open, keyboard input is not
++ *  sent to the session and the keyboard grab is released, so a PIN typed into the session
++ *  window (because the dialog did not get the focus) never reaches the remote host.
 + */
 +
-+/** @return true if the application asked for external prompts and the descriptor is usable. */
++/** Take over the descriptor named in FREERDP_EXTERNAL_PROMPT_FD: check that it is a socket,
++ *  set close-on-exec and remove the variable from the environment. Call once from the main
++ *  thread at client start, before anything starts other programs. */
++void sdl_external_prompt_init();
++
++/** @return true if the application asked for external prompts and the socket still works. */
 +[[nodiscard]] bool sdl_external_prompt_enabled();
 +
 +/** Ask the application for the security key PIN. Blocks until the application answers, the
@@ -452,6 +573,10 @@ index 0000000..7e9f8a6
 +/** Tell the application that the wait for the touch started (start=true) or ended.
 + *  @return true if the application was told, false if the SDL notice must be used. */
 +[[nodiscard]] bool sdl_external_prompt_touch(uint64_t id, bool start);
++
++/** @return true while a PIN request is open: keyboard events must not go to the session and
++ *  the keyboard must not be grabbed. */
++[[nodiscard]] bool sdl_external_prompt_keyboard_suspended();
 diff --git a/client/SDL/SDL3/sdl_channels.cpp b/client/SDL/SDL3/sdl_channels.cpp
 index 4607010..66c7cf4 100644
 --- a/client/SDL/SDL3/sdl_channels.cpp
@@ -477,6 +602,61 @@ index 4607010..66c7cf4 100644
  	if (e->cancelPreviousNotification)
  		sdl_notice_close(e->messageID);
  	else
+diff --git a/client/SDL/SDL3/sdl_freerdp.cpp b/client/SDL/SDL3/sdl_freerdp.cpp
+index a1a47b6..bb993c7 100644
+--- a/client/SDL/SDL3/sdl_freerdp.cpp
++++ b/client/SDL/SDL3/sdl_freerdp.cpp
+@@ -67,6 +67,7 @@
+ 
+ #include "dialogs/sdl_connection_dialog_hider.hpp"
+ #include "dialogs/sdl_dialogs.hpp"
++#include "dialogs/sdl_external_prompt.hpp"
+ #include "dialogs/sdl_notice_dialog.hpp"
+ #include "scoped_guard.hpp"
+ #include "sdl_channels.hpp"
+@@ -680,6 +681,9 @@ int main(int argc, char* argv[])
+ 		return rc;
+ 	}
+ 
++	/* Before anything can start another program: take over the prompt socket */
++	sdl_external_prompt_init();
++
+ 	if (!SDL_SetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED, "0"))
+ 		return -1;
+ 	if (!SDL_SetHint(SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR, "0"))
+diff --git a/client/SDL/SDL3/sdl_input.cpp b/client/SDL/SDL3/sdl_input.cpp
+index 7be29cd..4643371 100644
+--- a/client/SDL/SDL3/sdl_input.cpp
++++ b/client/SDL/SDL3/sdl_input.cpp
+@@ -23,6 +23,7 @@
+ #include "sdl_utils.hpp"
+ #include "sdl_prefs.hpp"
+ #include "sdl_touch.hpp"
++#include "dialogs/sdl_external_prompt.hpp"
+ 
+ #include <SDL3/SDL_oldnames.h>
+ 
+@@ -573,6 +574,11 @@ bool sdlInput::extract(const std::string& token, uint32_t& key, uint32_t& value)
+ 
+ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
+ {
++	/* While the application asks for the security key PIN, no key goes to the session: a PIN
++	 * typed into the session window by mistake must not reach the remote host. */
++	if (sdl_external_prompt_keyboard_suspended())
++		return true;
++
+ 	UINT32 rdp_scancode = scancode_to_rdp(ev.scancode);
+ #if defined(_WIN32)
+ 	/* CJK IMEs on Windows may set the extended bit for Right Shift, producing
+@@ -680,7 +686,7 @@ bool sdlInput::keyboard_grab(Uint32 windowID, bool enable)
+ 
+ 	auto settings = _sdl->context()->settings;
+ 	auto kbd_enabled = freerdp_settings_get_bool(settings, FreeRDP_GrabKeyboard);
+-	auto status = enable && kbd_enabled;
++	auto status = enable && kbd_enabled && !sdl_external_prompt_keyboard_suspended();
+ 	if (!_sdl->setGrabKeyboard(status))
+ 		WLog_Print(_sdl->getWLog(), WLOG_WARN, "Failed to ungrab keyboard");
+ 	return window->grabKeyboard(status);
 -- 
 2.56.1
 
