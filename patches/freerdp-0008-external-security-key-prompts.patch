@@ -1,0 +1,482 @@
+From 83cbdc0d563cce0d05302511f5c259646d074c1c Mon Sep 17 00:00:00 2001
+From: Eike B <147156563+eiblei@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 11:31:56 +0100
+Subject: [PATCH] sdl: let the starting application show the security key
+ prompts
+
+An application that starts sdl-freerdp (for example a launcher with its own
+toolkit) may want to show the WebAuthn security key PIN dialog and the
+"touch your security key" notice itself, so they look and behave like the
+rest of its windows.
+
+Opt-in: the application passes one end of a connected stream socket and
+names its descriptor in FREERDP_EXTERNAL_PROMPT_FD. Without the variable, or
+if the descriptor is not a socket, the SDL dialogs are used as before.
+
+On the socket the client writes "pin-request <id> <target>", "pin-abort
+<id>", "touch-start <id>" and "touch-end <id>" lines and reads "pin <id>
+<PIN>" or "cancel <id>". The PIN never passes the terminal, the log or the
+environment. A PIN request gives up after 120 seconds, on disconnect or when
+the socket closes, and then returns FALSE like a cancelled SDL dialog.
+Answers for another request id are discarded without logging them. The
+notice falls back to the SDL window if the socket is unusable.
+
+webauthn-ui: INFO lines report the external prompt, the request id and the
+outcome, never the PIN.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ client/SDL/SDL3/dialogs/CMakeLists.txt        |   2 +
+ client/SDL/SDL3/dialogs/sdl_dialogs.cpp       |  13 +
+ .../SDL/SDL3/dialogs/sdl_external_prompt.cpp  | 309 ++++++++++++++++++
+ .../SDL/SDL3/dialogs/sdl_external_prompt.hpp  |  52 +++
+ client/SDL/SDL3/sdl_channels.cpp              |   7 +-
+ 5 files changed, 382 insertions(+), 1 deletion(-)
+ create mode 100644 client/SDL/SDL3/dialogs/sdl_external_prompt.cpp
+ create mode 100644 client/SDL/SDL3/dialogs/sdl_external_prompt.hpp
+
+diff --git a/client/SDL/SDL3/dialogs/CMakeLists.txt b/client/SDL/SDL3/dialogs/CMakeLists.txt
+index 61e2f06..79efb11 100644
+--- a/client/SDL/SDL3/dialogs/CMakeLists.txt
++++ b/client/SDL/SDL3/dialogs/CMakeLists.txt
+@@ -46,6 +46,8 @@ set(SRCS
+     sdl_blend_mode_guard.hpp
+     sdl_notice_dialog.cpp
+     sdl_notice_dialog.hpp
++    sdl_external_prompt.cpp
++    sdl_external_prompt.hpp
+ )
+ 
+ list(APPEND LIBS sdl3_client_res winpr)
+diff --git a/client/SDL/SDL3/dialogs/sdl_dialogs.cpp b/client/SDL/SDL3/dialogs/sdl_dialogs.cpp
+index 8e1417e..ce4d1f3 100644
+--- a/client/SDL/SDL3/dialogs/sdl_dialogs.cpp
++++ b/client/SDL/SDL3/dialogs/sdl_dialogs.cpp
+@@ -28,6 +28,7 @@
+ #include <SDL3/SDL.h>
+ 
+ #include "../sdl_context.hpp"
++#include "sdl_external_prompt.hpp"
+ #include "sdl_dialogs.hpp"
+ #include "sdl_input_widget_pair.hpp"
+ #include "sdl_input_widget_pair_list.hpp"
+@@ -117,6 +118,18 @@ BOOL sdl_authenticate_ex(freerdp* instance, char** username, char** password, ch
+ 			break;
+ 	}
+ 
++	/* The application that started the client shows the security key PIN dialog itself.
++	 * Cancel, timeout and errors return FALSE, like a cancelled SDL dialog. */
++	if ((reason == AUTH_FIDO_PIN) && sdl_external_prompt_enabled())
++	{
++		char* pin = nullptr;
++		if (!sdl_external_prompt_pin(instance->context, target, &pin))
++			return FALSE;
++		free(*password);
++		*password = pin;
++		return TRUE;
++	}
++
+ 	char* title = nullptr;
+ 	size_t titlesize = 0;
+ 	if (reason == AUTH_FIDO_PIN)
+diff --git a/client/SDL/SDL3/dialogs/sdl_external_prompt.cpp b/client/SDL/SDL3/dialogs/sdl_external_prompt.cpp
+new file mode 100644
+index 0000000..7b384fe
+--- /dev/null
++++ b/client/SDL/SDL3/dialogs/sdl_external_prompt.cpp
+@@ -0,0 +1,309 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * SDL Client: security key prompts shown by the application that started the client
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include <freerdp/config.h>
++
++#include <winpr/assert.h>
++#include <freerdp/log.h>
++
++#include "sdl_external_prompt.hpp"
++
++#define TAG CLIENT_TAG("SDL.prompt")
++
++#if defined(_WIN32)
++
++bool sdl_external_prompt_enabled()
++{
++	return false;
++}
++
++BOOL sdl_external_prompt_pin([[maybe_unused]] rdpContext* context,
++                             [[maybe_unused]] const char* target, char** pin)
++{
++	WINPR_ASSERT(pin);
++	*pin = nullptr;
++	return FALSE;
++}
++
++bool sdl_external_prompt_touch([[maybe_unused]] uint64_t id, [[maybe_unused]] bool start)
++{
++	return false;
++}
++
++#else
++
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <cinttypes>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <string>
++
++#include <fcntl.h>
++#include <poll.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <winpr/crt.h>
++#include <winpr/sysinfo.h>
++
++namespace
++{
++/* The client gives up after this time, so an application that hangs cannot block the
++ * WebAuthn channel forever. The user cancelling the dialog is the normal way out. */
++constexpr UINT64 pinTimeoutMs = 120000;
++
++/* A CTAP2 PIN has at most 63 bytes. A longer line is not a valid answer. */
++constexpr size_t maxLine = 512;
++
++std::once_flag g_initOnce;
++int g_fd = -1;
++std::atomic<bool> g_broken{ false };
++std::mutex g_writeLock; /* lines from different threads must not interleave */
++std::mutex g_pinLock;   /* one PIN request at a time, so there is only one reader */
++std::atomic<uint64_t> g_nextId{ 1 };
++
++void init()
++{
++	// NOLINTNEXTLINE(concurrency-mt-unsafe)
++	const char* value = getenv("FREERDP_EXTERNAL_PROMPT_FD");
++	if (!value || (*value == '\0'))
++		return;
++
++	char* end = nullptr;
++	errno = 0;
++	const long fd = strtol(value, &end, 10);
++	if ((errno != 0) || !end || (*end != '\0') || (fd < 0) || (fd > INT32_MAX))
++	{
++		WLog_WARN(TAG, "webauthn-ui: FREERDP_EXTERNAL_PROMPT_FD is not a descriptor number, "
++		               "using the SDL dialogs");
++		return;
++	}
++
++	struct stat st = {};
++	if ((fstat(static_cast<int>(fd), &st) != 0) || !S_ISSOCK(st.st_mode))
++	{
++		WLog_WARN(TAG, "webauthn-ui: FREERDP_EXTERNAL_PROMPT_FD %ld is not a socket, "
++		               "using the SDL dialogs",
++		          fd);
++		return;
++	}
++
++	/* Programs the client starts must not inherit the socket */
++	(void)fcntl(static_cast<int>(fd), F_SETFD, FD_CLOEXEC);
++	g_fd = static_cast<int>(fd);
++	WLog_INFO(TAG, "webauthn-ui: security key prompts are shown by the application "
++	               "(external prompt)");
++}
++
++void mark_broken(const char* reason)
++{
++	if (!g_broken.exchange(true))
++		WLog_WARN(TAG, "webauthn-ui: external prompt socket unusable (%s)", reason);
++}
++
++bool send_line(const std::string& line)
++{
++	if (g_broken)
++		return false;
++
++	std::lock_guard<std::mutex> lock(g_writeLock);
++	size_t done = 0;
++	while (done < line.size())
++	{
++		/* MSG_NOSIGNAL: an application that is gone must not kill the client with SIGPIPE */
++		const ssize_t rc = send(g_fd, line.data() + done, line.size() - done, MSG_NOSIGNAL);
++		if ((rc < 0) && (errno == EINTR))
++			continue;
++		if (rc <= 0)
++		{
++			mark_broken("write failed");
++			return false;
++		}
++		done += static_cast<size_t>(rc);
++	}
++	return true;
++}
++
++/* The target is shown in the dialog title. Control characters would break the line format. */
++std::string printable(const char* text)
++{
++	std::string result = text ? text : "";
++	for (auto& c : result)
++	{
++		const auto u = static_cast<unsigned char>(c);
++		if ((u < 0x20) || (u == 0x7f))
++			c = '?';
++	}
++	return result;
++}
++
++enum class ReadResult
++{
++	Line,
++	Timeout,
++	Disconnected,
++	Closed,
++	Failed
++};
++
++/* Read one line. One byte at a time, with poll before each byte: the client never reads past
++ * the end of the answer and never blocks longer than the deadline, even on a partial line.
++ * A line that does not fit is skipped up to its end and reported as an empty line. */
++ReadResult read_line(rdpContext* context, UINT64 deadline, char* line, size_t size)
++{
++	size_t length = 0;
++	bool tooLong = false;
++	for (;;)
++	{
++		if (freerdp_shall_disconnect_context(context))
++			return ReadResult::Disconnected;
++
++		const UINT64 now = GetTickCount64();
++		if (now >= deadline)
++			return ReadResult::Timeout;
++
++		struct pollfd pfd = { g_fd, POLLIN, 0 };
++		const int ready = poll(&pfd, 1, static_cast<int>(std::min<UINT64>(250, deadline - now)));
++		if ((ready < 0) && (errno != EINTR))
++			return ReadResult::Failed;
++		if (ready <= 0)
++			continue;
++
++		char c = 0;
++		const ssize_t got = recv(g_fd, &c, 1, 0);
++		if ((got < 0) && ((errno == EINTR) || (errno == EAGAIN)))
++			continue;
++		if (got < 0)
++			return ReadResult::Failed;
++		if (got == 0)
++			return ReadResult::Closed;
++
++		if (c == '\n')
++		{
++			if (tooLong)
++				SecureZeroMemory(line, size);
++			line[tooLong ? 0 : length] = '\0';
++			return ReadResult::Line;
++		}
++		if (length + 1 >= size)
++			tooLong = true;
++		else
++			line[length++] = c;
++	}
++}
++} // namespace
++
++bool sdl_external_prompt_enabled()
++{
++	std::call_once(g_initOnce, init);
++	return g_fd >= 0;
++}
++
++BOOL sdl_external_prompt_pin(rdpContext* context, const char* target, char** pin)
++{
++	WINPR_ASSERT(context);
++	WINPR_ASSERT(pin);
++	*pin = nullptr;
++
++	if (!sdl_external_prompt_enabled())
++		return FALSE;
++
++	std::lock_guard<std::mutex> lock(g_pinLock);
++	const uint64_t id = g_nextId++;
++	const std::string number = std::to_string(id);
++	const std::string answerPrefix = "pin " + number + " ";
++	const std::string cancelLine = "cancel " + number;
++
++	if (!send_line("pin-request " + number + " " + printable(target) + "\n"))
++	{
++		WLog_WARN(TAG, "webauthn-ui: PIN request %" PRIu64 " cancelled, the application "
++		               "cannot be asked",
++		          id);
++		return FALSE;
++	}
++	WLog_INFO(TAG, "webauthn-ui: PIN request %" PRIu64 " sent to the application", id);
++
++	const UINT64 deadline = GetTickCount64() + pinTimeoutMs;
++	char line[maxLine] = {};
++	BOOL rc = FALSE;
++	const char* outcome = "cancelled";
++	for (;;)
++	{
++		const ReadResult result = read_line(context, deadline, line, sizeof(line));
++		if (result == ReadResult::Line)
++		{
++			if (strncmp(line, answerPrefix.c_str(), answerPrefix.size()) == 0)
++			{
++				const char* value = line + answerPrefix.size();
++				*pin = _strdup(value);
++				rc = (*pin != nullptr);
++				outcome = rc ? "PIN entered" : "out of memory";
++				break;
++			}
++			if (strcmp(line, cancelLine.c_str()) == 0)
++			{
++				outcome = "cancelled in the application";
++				break;
++			}
++			/* A late answer to an earlier request that timed out, or garbage. Its content is
++			 * never logged: it may be a PIN. */
++			SecureZeroMemory(line, sizeof(line));
++			WLog_WARN(TAG, "webauthn-ui: ignoring an answer that is not for PIN request %" PRIu64,
++			          id);
++			continue;
++		}
++
++		switch (result)
++		{
++			case ReadResult::Timeout:
++				outcome = "timed out";
++				(void)send_line("pin-abort " + number + "\n");
++				break;
++			case ReadResult::Disconnected:
++				outcome = "session disconnected";
++				(void)send_line("pin-abort " + number + "\n");
++				break;
++			case ReadResult::Closed:
++				outcome = "application closed the socket";
++				mark_broken("closed by the application");
++				break;
++			default:
++				outcome = "read failed";
++				mark_broken("read failed");
++				break;
++		}
++		break;
++	}
++
++	SecureZeroMemory(line, sizeof(line));
++	WLog_INFO(TAG, "webauthn-ui: PIN request %" PRIu64 " closed (%s)", id, outcome);
++	return rc;
++}
++
++bool sdl_external_prompt_touch(uint64_t id, bool start)
++{
++	if (!sdl_external_prompt_enabled())
++		return false;
++	return send_line(std::string(start ? "touch-start " : "touch-end ") + std::to_string(id) +
++	                 "\n");
++}
++
++#endif
+diff --git a/client/SDL/SDL3/dialogs/sdl_external_prompt.hpp b/client/SDL/SDL3/dialogs/sdl_external_prompt.hpp
+new file mode 100644
+index 0000000..7e9f8a6
+--- /dev/null
++++ b/client/SDL/SDL3/dialogs/sdl_external_prompt.hpp
+@@ -0,0 +1,52 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * SDL Client: security key prompts shown by the application that started the client
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++#include <cstdint>
++
++#include <freerdp/freerdp.h>
++
++/** An application that starts sdl-freerdp can show the WebAuthn (rdpewa) security key PIN
++ *  dialog and the "touch your security key" notice itself, in its own toolkit. It passes one
++ *  end of a connected stream socket to the client and names its descriptor number in the
++ *  environment variable FREERDP_EXTERNAL_PROMPT_FD. Without that variable nothing changes.
++ *
++ *  Lines on the socket, UTF-8, terminated by '\n', <id> is a decimal number:
++ *    client -> application:  "pin-request <id> <target>"   ask for the PIN
++ *                            "pin-abort <id>"              the client stopped waiting
++ *                            "touch-start <id>"            show the touch notice
++ *                            "touch-end <id>"              hide the touch notice
++ *    application -> client:  "pin <id> <PIN>"              the PIN for request <id>
++ *                            "cancel <id>"                 the user cancelled request <id>
++ *
++ *  The PIN only travels over this private socket: it is never printed, logged or put into
++ *  the environment or the command line.
++ */
++
++/** @return true if the application asked for external prompts and the descriptor is usable. */
++[[nodiscard]] bool sdl_external_prompt_enabled();
++
++/** Ask the application for the security key PIN. Blocks until the application answers, the
++ *  session is disconnected, the socket is closed or the timeout passes.
++ *  @param pin receives the PIN, allocated with malloc, on success.
++ *  @return TRUE if a PIN was entered, FALSE if the request was cancelled or failed. */
++[[nodiscard]] BOOL sdl_external_prompt_pin(rdpContext* context, const char* target, char** pin);
++
++/** Tell the application that the wait for the touch started (start=true) or ended.
++ *  @return true if the application was told, false if the SDL notice must be used. */
++[[nodiscard]] bool sdl_external_prompt_touch(uint64_t id, bool start);
+diff --git a/client/SDL/SDL3/sdl_channels.cpp b/client/SDL/SDL3/sdl_channels.cpp
+index 4607010..66c7cf4 100644
+--- a/client/SDL/SDL3/sdl_channels.cpp
++++ b/client/SDL/SDL3/sdl_channels.cpp
+@@ -31,6 +31,7 @@
+ #include "sdl_channels.hpp"
+ #include "sdl_context.hpp"
+ #include "sdl_disp.hpp"
++#include "dialogs/sdl_external_prompt.hpp"
+ #include "dialogs/sdl_notice_dialog.hpp"
+ 
+ void sdl_OnChannelConnectedEventHandler(void* context, const ChannelConnectedEventArgs* e)
+@@ -126,7 +127,11 @@ void sdl_OnUserNotificationEventHandler(void* context, const UserNotificationEve
+ 
+ 	/* This is called by the rdpewa channel thread while it waits for the user to touch the
+ 	 * security key. A blocking message box would stall the SDL main loop (and the touch),
+-	 * so show a notice window that is closed when the operation is done. */
++	 * so show a notice window that is closed when the operation is done.
++	 * If the application that started the client shows the notice itself, only tell it. */
++	if (sdl_external_prompt_touch(e->messageID, !e->cancelPreviousNotification))
++		return;
++
+ 	if (e->cancelPreviousNotification)
+ 		sdl_notice_close(e->messageID);
+ 	else
+-- 
+2.56.1
+

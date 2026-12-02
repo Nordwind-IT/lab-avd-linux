@@ -350,6 +350,14 @@ modules:
       - type: patch
         paths:
           - patches/freerdp-0003-sso-mib-account-hint-and-opt-out.patch
+      # SDL client: when the app passes a socket in FREERDP_EXTERNAL_PROMPT_FD,
+      # the security key PIN dialog and the touch notice are shown by the app
+      # (GTK) instead of the SDL windows; the PIN only travels over that socket.
+      # Without the variable the SDL dialogs of 0005/0006 stay. Applies on top
+      # of 0005.
+      - type: patch
+        paths:
+          - patches/freerdp-0008-external-security-key-prompts.patch
 
   # ---- Teams call-optimization add-in (freerdp-teams-redir) --------------
   # Unofficial FreeRDP 3 DVC plugin: runs Teams call media on the LOCAL
