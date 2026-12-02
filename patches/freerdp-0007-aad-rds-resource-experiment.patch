@@ -1,0 +1,256 @@
+From d5bcfaaa57c4e1a96ae78304cdc958ea0aa5e556 Mon Sep 17 00:00:00 2001
+From: Eike B <147156563+eiblei@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 11:28:30 +0100
+Subject: [PATCH] core: opt-in Windows Cloud Login resource for the AAD session
+ host token
+
+Experimental. FREERDP_AAD_RDS_RESOURCE selects the resource of the RDS AAD
+token and of the signed assertion: wcl (Windows Cloud Login app,
+/id/<deviceId>), wcl-name (same app, /name/<host>) or termsrv-id (Microsoft
+Remote Desktop, /id/<deviceId>). Unset keeps the current behaviour. The
+device id comes from the ARM response (deviceId); the id modes fall back to
+the default without it. aad-rds: logs the chosen resource at INFO and the
+mode is added to the authentication failure line.
+---
+ libfreerdp/core/aad.c         | 138 ++++++++++++++++++++++++++++++++--
+ libfreerdp/core/aad.h         |   2 +
+ libfreerdp/core/gateway/arm.c |   6 ++
+ 3 files changed, 139 insertions(+), 7 deletions(-)
+
+diff --git a/libfreerdp/core/aad.c b/libfreerdp/core/aad.c
+index a20cb54..8e947ef 100644
+--- a/libfreerdp/core/aad.c
++++ b/libfreerdp/core/aad.c
+@@ -19,6 +19,7 @@
+ 
+ #include <freerdp/config.h>
+ 
++#include <ctype.h>
+ #include <stdio.h>
+ #include <string.h>
+ 
+@@ -27,6 +28,7 @@
+ #include "../crypto/privatekey.h"
+ #include <freerdp/utils/http.h>
+ #include <freerdp/utils/aad.h>
++#include <winpr/environment.h>
+ 
+ #include <winpr/crypto.h>
+ #include <winpr/json.h>
+@@ -46,6 +48,10 @@ struct rdp_aad
+ 	char* nonce;
+ 	char* hostname;
+ 	char* scope;
++	char armDeviceId[37]; /* session host device id from the ARM response, "" if unknown */
++	const char* resourceHost;
++	const char* resourceKind; /* "name" or "id" */
++	const char* resourceMode;
+ 	wLog* log;
+ };
+ 
+@@ -261,6 +267,88 @@ fail:
+ 	return ret;
+ }
+ 
++/* EXPERIMENTAL: Microsoft's own clients request the session host token for the "Windows Cloud
++ * Login" app (270efc09-...) and address the host by device id. Whether Entra and the session host
++ * accept that from FreeRDP is untested, so it is opt-in. Unset keeps the "Microsoft Remote
++ * Desktop" resource with /name/<hostname>. The scope and the "u" claim of the signed assertion
++ * must name the same resource, so both are built from the fields set here. */
++static void aad_select_rds_resource(rdpAad* aad)
++{
++	char buf[32] = WINPR_C_ARRAY_INIT;
++	const char* mode = "default";
++	const char* value = buf;
++	BOOL byId = FALSE;
++
++	aad->resourceHost = "termsrv.wvd.microsoft.com";
++	aad->resourceKind = "name";
++
++	const DWORD rc = GetEnvironmentVariableA("FREERDP_AAD_RDS_RESOURCE", buf, sizeof(buf));
++	if (rc >= sizeof(buf))
++		value = "<too long>";
++	else if (rc > 0)
++	{
++		while (*value == ' ' || *value == '\t')
++			value++;
++		for (char* end = &buf[rc]; (end > value) && ((end[-1] == ' ') || (end[-1] == '\t')); end--)
++			end[-1] = '\0';
++	}
++
++	if ((rc == 0) || (*value == '\0'))
++		goto done;
++	if (_stricmp(value, "wcl") == 0)
++	{
++		mode = "wcl";
++		aad->resourceHost = "270efc09-cd0d-444b-a71f-39af4910ec45";
++		byId = TRUE;
++	}
++	else if (_stricmp(value, "wcl-name") == 0)
++	{
++		mode = "wcl-name";
++		aad->resourceHost = "270efc09-cd0d-444b-a71f-39af4910ec45";
++	}
++	else if (_stricmp(value, "termsrv-id") == 0)
++	{
++		mode = "termsrv-id";
++		byId = TRUE;
++	}
++	else
++		WLog_Print(aad->log, WLOG_WARN, "aad-rds: unknown FREERDP_AAD_RDS_RESOURCE '%s', ignored",
++		           value);
++
++	if (byId)
++	{
++		if (aad->armDeviceId[0] == '\0')
++		{
++			/* /name/ must not be sent to the Windows Cloud Login resource */
++			WLog_Print(aad->log, WLOG_WARN,
++			           "aad-rds: mode '%s' needs the ARM deviceId, none known, using default",
++			           mode);
++			mode = "default";
++			aad->resourceHost = "termsrv.wvd.microsoft.com";
++		}
++		else
++		{
++			char* id = _strdup(aad->armDeviceId);
++			if (id)
++			{
++				free(aad->hostname);
++				aad->hostname = id; /* the target of the resource URI */
++				aad->resourceKind = "id";
++			}
++			else
++			{
++				mode = "default";
++				aad->resourceHost = "termsrv.wvd.microsoft.com";
++			}
++		}
++	}
++
++done:
++	aad->resourceMode = mode;
++	WLog_Print(aad->log, WLOG_INFO, "aad-rds: session host token resource %s, target /%s/%s [%s]",
++	           aad->resourceHost, aad->resourceKind, aad->hostname, mode);
++}
++
+ int aad_client_begin(rdpAad* aad)
+ {
+ 	size_t size = 0;
+@@ -292,10 +380,11 @@ int aad_client_begin(rdpAad* aad)
+ 	if (p)
+ 		*p = '\0';
+ 
++	aad_select_rds_resource(aad);
++
+ 	if (winpr_asprintf(&aad->scope, &size,
+-	                   "ms-device-service%%3A%%2F%%2Ftermsrv.wvd.microsoft.com%%2Fname%%2F%s%%"
+-	                   "2Fuser_impersonation",
+-	                   aad->hostname) <= 0)
++	                   "ms-device-service%%3A%%2F%%2F%s%%2F%s%%2F%s%%2Fuser_impersonation",
++	                   aad->resourceHost, aad->resourceKind, aad->hostname) <= 0)
+ 		return -1;
+ 
+ 	if (!generate_pop_key(aad))
+@@ -366,12 +455,13 @@ static char* aad_create_jws_payload(rdpAad* aad, const char* ts_nonce)
+ 	                   "{"
+ 	                   "\"ts\":\"%li\","
+ 	                   "\"at\":\"%s\","
+-	                   "\"u\":\"ms-device-service://termsrv.wvd.microsoft.com/name/%s\","
++	                   "\"u\":\"ms-device-service://%s/%s/%s\","
+ 	                   "\"nonce\":\"%s\","
+ 	                   "\"cnf\":{\"jwk\":{\"kty\":\"RSA\",\"e\":\"%s\",\"n\":\"%s\"}},"
+ 	                   "\"client_claims\":\"{\\\"aad_nonce\\\":\\\"%s\\\"}\""
+ 	                   "}",
+-	                   ts, aad->access_token, aad->hostname, ts_nonce, e, n, aad->nonce);
++	                   ts, aad->access_token, aad->resourceHost, aad->resourceKind, aad->hostname,
++	                   ts_nonce, e, n, aad->nonce);
+ 	free(e);
+ 	free(n);
+ 
+@@ -587,8 +677,9 @@ static int aad_parse_state_auth(rdpAad* aad, wStream* s)
+ 
+ 	if (error_code != S_OK)
+ 	{
+-		WLog_Print(aad->log, WLOG_ERROR, "Authentication result: %s (0x%08" PRIx32 ")",
+-		           aad_auth_result_to_string(error_code), error_code);
++		WLog_Print(aad->log, WLOG_ERROR,
++		           "Authentication result: %s (0x%08" PRIx32 ") [aad-rds: %s]",
++		           aad_auth_result_to_string(error_code), error_code, aad->resourceMode);
+ 		goto fail;
+ 	}
+ 	aad->state = AAD_STATE_FINAL;
+@@ -804,6 +895,39 @@ static BOOL ensure_wellknown(WINPR_ATTR_UNUSED rdpContext* context)
+ 
+ #endif
+ 
++void aad_set_arm_device_id(rdpAad* aad, const char* deviceId)
++{
++	WINPR_ASSERT(aad);
++	aad->armDeviceId[0] = '\0';
++	if (!deviceId || !*deviceId)
++		return;
++
++	size_t len = strlen(deviceId);
++	if ((len == 38) && (deviceId[0] == '{') && (deviceId[37] == '}'))
++	{
++		deviceId++;
++		len -= 2;
++	}
++
++	/* accept only a plain GUID, it ends up in the token scope and the signed assertion */
++	BOOL valid = (len == 36);
++	for (size_t x = 0; valid && (x < len); x++)
++	{
++		const char c = deviceId[x];
++		const BOOL dash = (x == 8) || (x == 13) || (x == 18) || (x == 23);
++		valid = dash ? (c == '-') : (isxdigit((unsigned char)c) != 0);
++		aad->armDeviceId[x] = (char)tolower((unsigned char)c);
++	}
++
++	if (!valid)
++	{
++		aad->armDeviceId[0] = '\0';
++		WLog_Print(aad->log, WLOG_WARN, "aad-rds: ignoring invalid ARM deviceId");
++	}
++	else
++		aad->armDeviceId[len] = '\0';
++}
++
+ rdpAad* aad_new(rdpContext* context)
+ {
+ 	WINPR_ASSERT(context);
+diff --git a/libfreerdp/core/aad.h b/libfreerdp/core/aad.h
+index 41e5126..f28675a 100644
+--- a/libfreerdp/core/aad.h
++++ b/libfreerdp/core/aad.h
+@@ -46,6 +46,8 @@ FREERDP_LOCAL AAD_STATE aad_get_state(rdpAad* aad);
+ 
+ FREERDP_LOCAL void aad_free(rdpAad* aad);
+ 
++FREERDP_LOCAL void aad_set_arm_device_id(rdpAad* aad, const char* deviceId);
++
+ WINPR_ATTR_MALLOC(aad_free, 1)
+ WINPR_ATTR_NODISCARD
+ FREERDP_LOCAL rdpAad* aad_new(rdpContext* context);
+diff --git a/libfreerdp/core/gateway/arm.c b/libfreerdp/core/gateway/arm.c
+index b15bb12..e2d4801 100644
+--- a/libfreerdp/core/gateway/arm.c
++++ b/libfreerdp/core/gateway/arm.c
+@@ -1138,7 +1138,13 @@ static BOOL arm_fill_gateway_parameters(rdpArm* arm, const char* message, size_t
+ 	}
+ 
+ 	if (freerdp_settings_get_bool(settings, FreeRDP_AadSecurity))
++	{
++		/* The session host device id is only needed for the experimental AAD resource */
++		WINPR_JSON* id = WINPR_JSON_GetObjectItemCaseSensitive(json, "deviceId");
++		aad_set_arm_device_id(arm->context->rdp->aad,
++		                      WINPR_JSON_IsString(id) ? WINPR_JSON_GetStringValue(id) : nullptr);
+ 		status = TRUE;
++	}
+ 	else
+ 		status = arm_fill_rdstls(arm, settings, json, redirectedServerCert);
+ 
+-- 
+2.56.1
+
